@@ -80,6 +80,7 @@ export class FilesView {
       );
       return;
     }
+    if (!files.length) this.grid.append(h('p.empty-note', 'Nothing matches.'));
     for (const f of files) this.grid.append(this.card(f));
   }
 
@@ -117,6 +118,8 @@ export class FilesView {
   }
 
   async importFile(f) {
+    if (this.importing) return; // a double click would make two schemes
+    this.importing = true;
     try {
       const res = await api.importFile(f.name);
       await store.refreshProjects();
@@ -128,6 +131,8 @@ export class FilesView {
       );
     } catch (err) {
       errorToast(err, 'Import failed');
+    } finally {
+      this.importing = false;
     }
   }
 

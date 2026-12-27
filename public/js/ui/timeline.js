@@ -6,8 +6,10 @@ import { newFrame, MAX_HOLD_MS } from '../core/project.js';
 import { buildSchedule, scheduleLength } from '../player.js';
 
 export class Timeline {
-  constructor({ onPlayToggle, onEffects }) {
+  /** onEdit runs before a frame is changed or chosen here, so playback of the old frames can stop. */
+  constructor({ onPlayToggle, onEffects, onEdit }) {
     this.onPlayToggle = onPlayToggle;
+    this.onEdit = onEdit;
     this.onEffects = onEffects;
     this.cards = new Map();
     this.el = h('section.timeline', { 'aria-label': 'Animation frames' });
@@ -59,9 +61,17 @@ export class Timeline {
       const card = frame && this.cards.get(frame.id);
       if (card) {
         card.el.classList.add('playing');
-        card.el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        this.reveal(card);
       }
     }
+  }
+
+  /** Scroll the strip to a card. (scrollIntoView would move the whole page too.) */
+  reveal(card) {
+    const strip = this.strip.getBoundingClientRect();
+    const box = card.el.getBoundingClientRect();
+    if (box.left < strip.left) this.strip.scrollLeft -= strip.left - box.left + 8;
+    else if (box.right > strip.right) this.strip.scrollLeft += box.right - strip.right + 8;
   }
 
   render(full = false) {
@@ -72,9 +82,11 @@ export class Timeline {
     const ids = frames.map((f) => f.id).join(',');
     if (full || ids !== this.lastIds) {
       this.lastIds = ids;
+      const scrolled = this.strip.scrollLeft;
       clear(this.strip);
       this.cards.clear();
-      frames.forEach((f, i) => this.strip.append(this.buildCard(f, i)));
+      frames.forEach((f) => this.strip.append(this.buildCard(f)));
+      this.strip.scrollLeft = scrolled;
     }
     frames.forEach((f, i) => {
       const card = this.cards.get(f.id);
@@ -102,20 +114,32 @@ export class Timeline {
     this.totals.title = s.frameWriteMs ? `With ~${s.frameWriteMs} ms of USB writes per frame, one loop takes about ${formatMs(real)} on the cabinet` : '';
     if (frames.length > 1 && s.frameWriteMs) this.totals.textContent += ` · ≈ ${formatMs(real)} on the cabinet`;
     this.el.classList.toggle('single', frames.length === 1);
+    const current = store.frame.id;
+    if (current !== this.revealed && !this.playing) this.reveal(this.cards.get(current));
+    this.revealed = current;
     if (!this.playing) this.setPlaying(false);
   }
 
-  buildCard(frame, index) {
+  /** Show and edit a frame. */
+  choose(id) {
+    this.onEdit();
+    store.setFrameIndex(store.project.frames.findIndex((f) => f.id === id));
+  }
+
+  buildCard(frame) {
     const canvas = h('canvas.thumb');
     const no = h('span.frame-no');
     const ms = h('input.frame-ms', { type: 'number', min: 0, max: MAX_HOLD_MS, step: 10, 'aria-label': 'Frame duration in milliseconds' });
     const split = h('span.frame-split', { hidden: true });
     ms.addEventListener('change', () => {
-      const v = Math.max(0, Math.min(MAX_HOLD_MS, Math.round(Number(ms.value) || 0)));
-      const i = store.project.frames.findIndex((f) => f.id === frame.id);
-      store.changeFrames((frames) => {
-        frames[i].ms = v;
-      });
+      const current = store.project?.frames.find((f) => f.id === frame.id);
+      if (!current) return;
+      const typed = parseFloat(ms.value);
+      const v = Number.isFinite(typed) ? Math.max(0, Math.min(MAX_HOLD_MS, Math.round(typed))) : current.ms;
+      ms.value = String(v);
+      if (v === current.ms) return;
+      this.onEdit();
+      store.changeFrames(() => (current.ms = v));
     });
     ms.addEventListener('click', (e) => e.stopPropagation());
     const el = h(
@@ -124,11 +148,12 @@ export class Timeline {
         role: 'option',
         tabindex: 0,
         draggable: 'true',
-        onclick: () => store.setFrameIndex(store.project.frames.findIndex((f) => f.id === frame.id)),
+        onclick: () => this.choose(frame.id),
         onkeydown: (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
+          // Enter in the duration field has to reach the field.
+          if (e.target === el && (e.key === 'Enter' || e.key === ' ')) {
             e.preventDefault();
-            store.setFrameIndex(store.project.frames.findIndex((f) => f.id === frame.id));
+            this.choose(frame.id);
           }
         },
         ondragstart: (e) => {
@@ -152,9 +177,10 @@ export class Timeline {
           const from = frames.findIndex((f) => f.id === id);
           const to = frames.findIndex((f) => f.id === frame.id);
           if (from < 0 || to < 0 || from === to) return;
-          store.changeFrames((list) => list.splice(to, 0, list.splice(from, 1)[0]));
-          store.frameIndex = to;
-          store.emit('frame');
+          this.edit((list) => {
+            list.splice(to, 0, list.splice(from, 1)[0]);
+            return to;
+          });
         },
       },
       h('div.frame-thumb', canvas, split),
@@ -164,32 +190,45 @@ export class Timeline {
     return el;
   }
 
+  /** Add, remove or move frames. fn(frames) returns the index of the frame to show afterwards. */
+  edit(fn) {
+    this.onEdit();
+    store.changeFrames((frames) => (store.frameIndex = fn(frames)));
+    store.syncColorFromSelection();
+  }
+
   duplicate() {
     const i = store.frameIndex;
-    store.changeFrames((frames) => frames.splice(i + 1, 0, newFrame(frames[i].pins.length, frames[i].ms, frames[i].pins)));
-    store.setFrameIndex(i + 1);
+    this.edit((frames) => {
+      frames.splice(i + 1, 0, newFrame(frames[i].pins.length, frames[i].ms, frames[i].pins));
+      return i + 1;
+    });
   }
 
   addBlank() {
     const i = store.frameIndex;
-    store.changeFrames((frames) => frames.splice(i + 1, 0, newFrame(frames[i].pins.length, store.settings.defaultFrameMs)));
-    store.setFrameIndex(i + 1);
+    this.edit((frames) => {
+      frames.splice(i + 1, 0, newFrame(frames[i].pins.length, store.settings.defaultFrameMs));
+      return i + 1;
+    });
   }
 
   move(delta) {
     const i = store.frameIndex;
     const j = i + delta;
     if (j < 0 || j >= store.project.frames.length) return;
-    store.changeFrames((frames) => ([frames[i], frames[j]] = [frames[j], frames[i]]));
-    store.frameIndex = j;
-    store.emit('frame');
+    this.edit((frames) => {
+      [frames[i], frames[j]] = [frames[j], frames[i]];
+      return j;
+    });
   }
 
   remove() {
     if (store.project.frames.length < 2) return;
     const i = store.frameIndex;
-    store.changeFrames((frames) => frames.splice(i, 1));
-    store.frameIndex = Math.min(i, store.project.frames.length - 1);
-    store.emit('frame');
+    this.edit((frames) => {
+      frames.splice(i, 1);
+      return Math.min(i, frames.length - 1);
+    });
   }
 }

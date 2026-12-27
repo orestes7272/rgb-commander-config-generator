@@ -131,13 +131,15 @@ export function expandToPins(values, pinCount) {
   return Array.from({ length: pinCount }, (_, i) => values[i % values.length]);
 }
 
+export const MAX_FILE_NAME = 80;
+
 // Names RGBcommander treats specially in rgbadefault= / rgba=.
 const RESERVED = new Set(['OFF', 'RANDOM', 'STATIC', 'static']);
 
 /** Returns an error message, or null when the name (without .rgba) is usable. */
 export function validateFileName(name) {
   if (typeof name !== 'string' || !name) return 'Enter a file name';
-  if (name.length > 80) return 'Keep the file name under 80 characters';
+  if (name.length > MAX_FILE_NAME) return `Keep the file name to ${MAX_FILE_NAME} characters or fewer`;
   if (/\.rgba$/i.test(name)) return 'Leave off the .rgba extension; it is added for you';
   if (name.startsWith('.')) return 'The name cannot start with a dot (RGBcommander chokes on hidden "._" files)';
   if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name)) return 'Use letters, numbers, - and _ only (it ends up in rgbcmdd.xml attributes)';
@@ -157,7 +159,18 @@ export function suggestFileName(displayName, prefix = '') {
   const cleanPrefix = String(prefix || '').replace(/[^A-Za-z0-9_-]/g, '');
   let name = cleanPrefix + (slug || 'scheme');
   if (!/^[A-Za-z0-9]/.test(name)) name = 'x' + name;
-  return name;
+  if (RESERVED.has(name)) name += '_1';
+  return name.slice(0, MAX_FILE_NAME);
+}
+
+/** A free name for a copy of a file: "x" -> "x_copy", then "x_copy2"… `taken` is a Set of names. */
+export function copyFileName(fileName, taken) {
+  for (let i = 1; ; i++) {
+    const suffix = i === 1 ? '_copy' : `_copy${i}`;
+    // Shorten the name, not the suffix: a cut-off suffix would never become unique.
+    const name = String(fileName).slice(0, MAX_FILE_NAME - suffix.length) + suffix;
+    if (!taken.has(name)) return name;
+  }
 }
 
 /** "custom_mike_blue" -> "Mike blue": a display name for an imported file. */

@@ -18,6 +18,7 @@ export function openEffectsDialog() {
   const paramsFor = (effect) => {
     const p = { ...defaultParams(effect), ...remembered[effect.id] };
     for (const def of effect.params) if (def.type === 'colors' && !p[def.id]) p[def.id] = defaultStops(store.color, store.frame.pins, store.controls);
+    if (p.scope === 'selection' && !store.selection.size) p.scope = 'all';
     return p;
   };
   let params = paramsFor(EFFECTS.find((e) => e.id === effectId));
@@ -57,7 +58,7 @@ export function openEffectsDialog() {
     info.textContent =
       result.mode === 'insert'
         ? `Adds ${frames.length} frame${frames.length === 1 ? '' : 's'} after frame ${store.frameIndex + 1}.`
-        : `Replaces ${n === 1 ? 'the current frame' : `all ${n} frames`} with ${frames.length} new ones.`;
+        : `Replaces ${n === 1 ? 'the current frame' : `all ${n} frames`} with ${frames.length} new one${frames.length === 1 ? '' : 's'}.`;
     info.textContent += ` Preview loop ≈ ${formatMs(loop)}${store.settings.simulateHardware && store.settings.frameWriteMs ? ' including estimated USB time' : ''}. Ctrl+Z undoes it.`;
     if (applyBtn) applyBtn.querySelector('span').textContent = result.mode === 'insert' ? 'Insert frames' : 'Replace frames';
   }
@@ -171,9 +172,9 @@ export function openEffectsDialog() {
           store.changeFrames((frames) => {
             if (result.mode === 'insert') frames.splice(index + 1, 0, ...created);
             else frames.splice(0, frames.length, ...created);
+            store.frameIndex = result.mode === 'insert' ? index + 1 : 0;
           });
-          store.frameIndex = result.mode === 'insert' ? index + 1 : 0;
-          store.emit('frame', 'project');
+          store.syncColorFromSelection();
         },
       },
     ],

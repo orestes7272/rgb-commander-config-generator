@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
 import { prepareDirs, dropPrivileges, canWrite, ownerOf, currentUser, permissionAdvice } from './system.js';
@@ -9,12 +10,23 @@ const log = (...args) => console.log(new Date().toISOString(), ...args);
 
 const LOOPBACK_NAMES = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
+function parseUrl(target) {
+  try {
+    // Appended rather than resolved, because "//x" would be read as a host name.
+    return new URL(target.startsWith('/') ? `http://localhost${target}` : target, 'http://localhost');
+  } catch {
+    throw new HttpError(400, 'Malformed URL');
+  }
+}
+
 export async function createHandler(config, hooks) {
   const api = createApi(config, hooks);
   return async function handle(req, res) {
-    const url = new URL(req.url, 'http://localhost');
-    const { pathname } = url;
+    let pathname = req.url;
     try {
+      // Everything that can throw belongs in here: a rejected handler would take the whole server down.
+      const url = parseUrl(req.url);
+      pathname = url.pathname;
       if (config.loopbackOnly && !LOOPBACK_NAMES.has(String(req.headers.host || '').replace(/:\d+$/, '').toLowerCase())) {
         throw new HttpError(403, 'This app only answers to localhost');
       }
@@ -35,7 +47,9 @@ export async function createHandler(config, hooks) {
       const advice = status === 500 ? await permissionAdvice(err) : null;
       if (status === 500) log('Error', req.method, pathname, advice || err);
       const message = advice || (status === 500 ? 'Internal error: ' + err.message : err.message);
-      if (!res.headersSent) send(res, status, { error: message, ...(advice ? { code: 'not-writable' } : {}), ...(err.extra || {}) });
+      // Giving up on an oversized body cuts the connection, so tell the client not to reuse it.
+      const headers = status === 413 ? { Connection: 'close' } : {};
+      if (!res.headersSent) send(res, status, { error: message, ...(advice ? { code: 'not-writable' } : {}), ...(err.extra || {}) }, headers);
       else res.end();
     }
   };
@@ -64,7 +78,16 @@ export async function start(env = process.env, hooks = {}) {
   return { server, config };
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+/** Is this file the program being run (also through a symlink), rather than imported? */
+function isMain() {
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const { server } = await start();
   const stop = (signal) => {
     log(`${signal} received, shutting down`);

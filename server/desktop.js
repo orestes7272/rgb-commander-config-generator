@@ -67,6 +67,9 @@ function parseArgs(argv) {
   return opts;
 }
 
+/** Shells don't expand the ~ in --output=~/Sync. */
+const expandHome = (p) => (p === '~' || p.startsWith('~/') ? path.join(home, p.slice(1)) : p);
+
 function which(cmd) {
   if (cmd.includes('/')) return existsSync(cmd) ? cmd : null;
   for (const dir of (process.env.PATH || '').split(':')) {
@@ -108,8 +111,10 @@ async function runningHere(port) {
   }
 }
 
-/** Double-quote a path for a .desktop Exec= line. */
-const execQuote = (p) => `"${p.replace(/(["`$\\])/g, '\\$1')}"`;
+// Values in .desktop files are unescaped once as strings before anything else reads them.
+const desktopString = (s) => s.replace(/\\/g, '\\\\');
+/** Double-quote a path for a .desktop Exec= line, where % also introduces field codes. */
+const execQuote = (p) => desktopString(`"${p.replace(/(["`$\\])/g, '\\$1').replace(/%/g, '%%')}"`);
 
 async function install() {
   const appimage = process.env.APPIMAGE;
@@ -125,7 +130,7 @@ async function install() {
     'Name=RGBcommander Studio',
     'Comment=Design RGBcommander button lighting for Ultimarc LED boards',
     `Exec=${execQuote(appimage)}`,
-    `TryExec=${appimage}`,
+    `TryExec=${desktopString(appimage)}`,
     `Icon=${APP_ID}`,
     'Terminal=false',
     'Categories=Utility;',
@@ -151,7 +156,7 @@ async function main() {
   if (opts.action === 'install') return install();
   if (opts.action === 'uninstall') return uninstall();
 
-  const dataDir = path.resolve(opts.data || process.env.DATA_DIR || path.join(xdgData, APP_ID));
+  const dataDir = path.resolve(expandHome(opts.data || '') || process.env.DATA_DIR || path.join(xdgData, APP_ID));
   const host = opts.host || process.env.HOST || '127.0.0.1';
   const fixedPort = opts.port ?? (process.env.PORT ? Number(process.env.PORT) : undefined);
   const port = fixedPort ?? DEFAULT_PORT;
@@ -164,15 +169,19 @@ async function main() {
     return;
   }
 
-  let deadline = Infinity;
+  // When each open window counts as gone. Every page load is a window of its own,
+  // so closing one leaves the app running for the others.
+  const windows = new Map();
   const hooks = opts.open
     ? {
-        onPing: () => (deadline = performance.now() + IDLE_MS),
-        onBye: () => (deadline = Math.min(deadline, performance.now() + BYE_MS)),
+        onPing: (id) => windows.set(id, performance.now() + IDLE_MS),
+        onBye: (id) => {
+          if (windows.has(id)) windows.set(id, Math.min(windows.get(id), performance.now() + BYE_MS));
+        },
       }
     : {};
   const env = { ...process.env, HOST: host, PORT: String(port), DATA_DIR: dataDir, RCS_DESKTOP: '1', PUID: '', PGID: '' };
-  if (opts.output) env.OUTPUT_DIR = path.resolve(opts.output);
+  if (opts.output) env.OUTPUT_DIR = path.resolve(expandHome(opts.output));
   else if (!process.env.OUTPUT_DIR) env.DEFAULT_OUTPUT_DIR = path.join(home, 'rgbcommander', 'rgba');
 
   let server;
@@ -199,7 +208,9 @@ async function main() {
     console.log('Close the app window to quit, or press Ctrl+C here.\n');
     openWindow(url, dataDir);
     setInterval(() => {
-      if (performance.now() > deadline) {
+      if (!windows.size) return; // still waiting for the first window
+      for (const [id, goneAt] of windows) if (performance.now() > goneAt) windows.delete(id);
+      if (!windows.size) {
         console.log('The app window was closed; stopping.');
         stop();
       }

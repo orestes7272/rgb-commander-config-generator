@@ -1,7 +1,7 @@
-import { h, icon, iconButton, clear, isTyping, isControl } from '../dom.js';
+import { h, icon, iconButton, clear, keepFocus, isTyping, isControl } from '../dom.js';
 import { store } from '../store.js';
 import { PanelView } from '../ui/panel.js';
-import { confirmDialog, toast } from '../ui/dialogs.js';
+import { confirmDialog, toast, errorToast } from '../ui/dialogs.js';
 import { showMenu } from '../ui/menu.js';
 import { BOARDS, CHANNEL_ORDERS, getBoard, portPinsWithOrder } from '../core/boards.js';
 import {
@@ -18,6 +18,12 @@ import { blankPins, setControlColor } from '../core/project.js';
 
 const SNAP = 5;
 const clone = (v) => structuredClone(v);
+
+/** The whole number typed into an input, kept within min–max; `fallback` when there's none. */
+function readInt(input, fallback, min = -Infinity, max = Infinity) {
+  const n = Math.round(parseFloat(input.value));
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+}
 
 export class LayoutView {
   constructor() {
@@ -44,7 +50,7 @@ export class LayoutView {
     this.undoBtn = iconButton('undo', { title: 'Undo', kbd: 'Ctrl+Z', onclick: () => store.undoLayout() });
     this.redoBtn = iconButton('redo', { title: 'Redo', kbd: 'Ctrl+Shift+Z', onclick: () => store.redoLayout() });
     this.snapBtn = h('button.btn.small.toggle', { type: 'button', title: 'Snap to a 5 mm grid while dragging (hold Alt to override)', onclick: () => ((this.snap = !this.snap), this.renderToolbar()) }, icon('magnet', { size: 15 }), h('span', 'Snap'));
-    this.portsBtn = h('button.btn.small.toggle', { type: 'button', title: 'Show LED port numbers', onclick: () => store.saveSettings({ showPorts: !store.settings.showPorts }) }, icon('hash', { size: 15 }), h('span', 'Ports'));
+    this.portsBtn = h('button.btn.small.toggle', { type: 'button', title: 'Show LED port numbers', onclick: () => store.saveSettings({ showPorts: !store.settings.showPorts }).catch((err) => errorToast(err, 'Could not save the setting')) }, icon('hash', { size: 15 }), h('span', 'Ports'));
 
     const addButtons = Object.entries(CONTROL_KINDS).map(([kind, k]) =>
       h('button.btn.small', { type: 'button', title: `Add a ${k.label.toLowerCase()} (${k.hint})`, onclick: () => this.add(kind) }, icon('plus', { size: 14 }), h('span', k.label)),
@@ -89,7 +95,7 @@ export class LayoutView {
   unmount() {
     this.unsubs.forEach((u) => u());
     document.removeEventListener('keydown', this.onKey);
-    store.scheduleLayoutSave.flush?.();
+    store.flushLayout();
   }
 
   get layout() {
@@ -150,6 +156,8 @@ export class LayoutView {
   }
 
   select(ids, mode = 'replace') {
+    // Finish a value that's still being typed: it belongs to the old selection.
+    if (this.inspector.contains(document.activeElement)) document.activeElement.blur();
     if (mode === 'replace') this.selection = new Set(ids);
     else if (mode === 'add') ids.forEach((id) => this.selection.add(id));
     else ids.forEach((id) => (this.selection.has(id) ? this.selection.delete(id) : this.selection.add(id)));
@@ -163,6 +171,13 @@ export class LayoutView {
   }
 
   renderInspector() {
+    const key = [...this.selection].join();
+    if (key === this.inspectorKey) keepFocus(this.inspector, () => this.fillInspector());
+    else this.fillInspector(); // different controls, so different fields
+    this.inspectorKey = key;
+  }
+
+  fillInspector() {
     clear(this.inspector);
     const sel = this.selected();
     if (sel.length === 1) this.inspector.append(this.controlForm(sel[0]));
@@ -177,12 +192,15 @@ export class LayoutView {
   /**
    * Wire an inspector input to the layout. Edits record one undo step (one per
    * drag for sliders) and redraw the panel; the inspector itself is only rebuilt
-   * when `rebuild` is set, so typing and dragging keep focus.
+   * when `rebuild` is set, so typing and dragging keep focus. For text and
+   * number fields `apply` returns the value that was kept, which may differ
+   * from what was typed.
    */
   bind(input, apply, { live = false, rebuild = false } = {}) {
     const run = (record) => {
       if (record) this.record();
-      apply(input);
+      const kept = apply(input);
+      if (input.type === 'number' || input.type === 'text') input.value = kept;
       this.quiet = !rebuild;
       this.commit();
       this.quiet = false;
@@ -192,7 +210,10 @@ export class LayoutView {
         run(!this.sliding);
         this.sliding = true;
       });
-      input.addEventListener('change', () => (this.sliding = false));
+      const end = () => (this.sliding = false);
+      input.addEventListener('change', end);
+      // Not every browser sends 'change' when a drag ends where it started.
+      input.addEventListener('pointerup', () => setTimeout(end));
     } else {
       input.addEventListener('change', () => run(true));
     }
@@ -202,14 +223,22 @@ export class LayoutView {
   controlForm(c) {
     const board = this.board;
     const names = h('datalist', { id: 'control-names' }, standardControlNames().map((n) => h('option', { value: n })));
-    const nameOk = RGBCMD_NAME_RE.test(c.name);
-    const nameInput = this.bind(
-      h('input.mono', { type: 'text', value: c.name, list: 'control-names', maxlength: 40, spellcheck: 'false' }),
-      (i) => {
-        c.name = i.value.trim().toUpperCase().replace(/[^\w.-]/g, '_');
-      },
-      { rebuild: true },
-    );
+    // Updated in place: rebuilding here would swallow the click that ended the typing.
+    const title = h('h2');
+    const nameHint = h('span.prop-hint');
+    const showName = () => {
+      title.textContent = c.name || 'Control';
+      nameHint.textContent =
+        c.name && !RGBCMD_NAME_RE.test(c.name)
+          ? 'Not a standard RGBcommander name. Fine for animations, but game configs won’t find it.'
+          : 'Used in rgbcmdd.xml, e.g. P1_BUTTON1, P2_START.';
+    };
+    showName();
+    const nameInput = this.bind(h('input.mono', { type: 'text', value: c.name, list: 'control-names', maxlength: 40, spellcheck: 'false' }), (i) => {
+      c.name = i.value.trim().toUpperCase().replace(/[^\w.-]/g, '_');
+      showName();
+      return c.name;
+    });
     const labelInput = this.bind(h('input', { type: 'text', value: c.label, maxlength: 12 }), (i) => (c.label = i.value));
     const kind = this.bind(
       h('select', Object.entries(CONTROL_KINDS).map(([k, v]) => h('option', { value: k, selected: c.kind === k }, `${v.label} (${v.hint})`))),
@@ -228,8 +257,8 @@ export class LayoutView {
       },
       { live: true },
     );
-    const x = this.bind(h('input.num', { type: 'number', value: c.x, step: 1 }), (i) => (c.x = Math.round(Number(i.value) || 0)));
-    const y = this.bind(h('input.num', { type: 'number', value: c.y, step: 1 }), (i) => (c.y = Math.round(Number(i.value) || 0)));
+    const x = this.bind(h('input.num', { type: 'number', value: c.x, step: 1 }), (i) => (c.x = readInt(i, c.x)));
+    const y = this.bind(h('input.num', { type: 'number', value: c.y, step: 1 }), (i) => (c.y = readInt(i, c.y)));
 
     const w = c.wiring || { mode: 'none' };
     const modes = [
@@ -290,12 +319,14 @@ export class LayoutView {
     } else if (w.mode === 'pins') {
       const pin = (ch) =>
         this.bind(h('input.num', { type: 'number', min: 1, max: board.pinCount, value: w[ch] }), (i) => {
-          c.wiring = { ...c.wiring, [ch]: Math.max(1, Math.min(board.pinCount, Math.round(Number(i.value) || 1))) };
+          c.wiring = { ...c.wiring, [ch]: readInt(i, c.wiring[ch], 1, board.pinCount) };
+          return c.wiring[ch];
         });
       wiringFields.append(h('div.prop-row', this.field('Red pin', pin('r')), this.field('Green pin', pin('g')), this.field('Blue pin', pin('b'))), h('p.prop-hint', `Pins 1–${board.pinCount}, same numbers as the pin="…" attribute in rgbcmdd.xml.`));
     } else if (w.mode === 'single') {
       const pin = this.bind(h('input.num', { type: 'number', min: 1, max: board.pinCount, value: w.pin }), (i) => {
-        c.wiring = { ...c.wiring, pin: Math.max(1, Math.min(board.pinCount, Math.round(Number(i.value) || 1))) };
+        c.wiring = { ...c.wiring, pin: readInt(i, c.wiring.pin, 1, board.pinCount) };
+        return c.wiring.pin;
       });
       const tint = this.bind(h('input.color-input', { type: 'color', value: w.tint || '#ffffff' }), (i) => (c.wiring = { ...c.wiring, tint: i.value }));
       wiringFields.append(h('div.prop-row', this.field('Pin', pin), this.field('LED colour', tint)), h('p.prop-hint', 'For plain single-colour LEDs. The scheme sets its brightness; the colour is only for the preview.'));
@@ -305,9 +336,9 @@ export class LayoutView {
 
     return h(
       'div.props',
-      h('div.props-head', h('h2', c.name || 'Control'), iconButton('trash', { title: 'Delete', onclick: () => this.remove() })),
+      h('div.props-head', title, iconButton('trash', { title: 'Delete', onclick: () => this.remove() })),
       names,
-      this.field('RGBcommander name', nameInput, c.name && !nameOk ? 'Not a standard RGBcommander name. Fine for animations, but game configs won’t find it.' : 'Used in rgbcmdd.xml, e.g. P1_BUTTON1, P2_START.'),
+      h('label.prop', h('span.prop-label', 'RGBcommander name'), nameInput, nameHint),
       h('div.prop-row', this.field('Label', labelInput), this.field('Type', kind)),
       h('div.prop-row', this.field('X (mm)', x), this.field('Y (mm)', y)),
       h('label.prop', sizeLabel, size),
@@ -351,8 +382,8 @@ export class LayoutView {
       },
       { rebuild: true },
     );
-    const width = this.bind(h('input.num', { type: 'number', min: 100, max: 3000, value: l.width }), (i) => (l.width = Math.max(100, Math.min(3000, Math.round(Number(i.value) || 800)))));
-    const height = this.bind(h('input.num', { type: 'number', min: 100, max: 3000, value: l.height }), (i) => (l.height = Math.max(100, Math.min(3000, Math.round(Number(i.value) || 300)))));
+    const width = this.bind(h('input.num', { type: 'number', min: 100, max: 3000, value: l.width }), (i) => (l.width = readInt(i, l.width, 100, 3000)));
+    const height = this.bind(h('input.num', { type: 'number', min: 100, max: 3000, value: l.height }), (i) => (l.height = readInt(i, l.height, 100, 3000)));
     const color = this.bind(h('input.color-input', { type: 'color', value: l.panelColor }), (i) => (l.panelColor = i.value));
     const lit = store.controls.filter((c) => c.pins).length;
     return h(
@@ -453,9 +484,10 @@ export class LayoutView {
   }
 
   nextName(base) {
+    if (!base) return '';
     const taken = new Set(this.layout.controls.map((c) => c.name));
     const m = /^(.*?)(\d+)$/.exec(base);
-    if (!taken.has(base) && base) return base;
+    if (!taken.has(base)) return base;
     const stem = m ? m[1] : base + '_';
     let n = m ? Number(m[2]) + 1 : 2;
     while (taken.has(`${stem}${n}`)) n++;
@@ -538,7 +570,6 @@ export class LayoutView {
     const stick2 = this.layout.controls.find((c) => c.name === 'P2_JOYSTICK');
     const dx = stick1 && stick2 ? stick2.x - stick1.x : Math.round(this.layout.width / 2);
     const dy = stick1 && stick2 ? stick2.y - stick1.y : 0;
-    this.record();
     const free = this.freePorts().filter((n) => n > this.board.portCount / 2).concat(this.freePorts().filter((n) => n <= this.board.portCount / 2));
     const created = [];
     let skipped = 0;
@@ -548,16 +579,19 @@ export class LayoutView {
         skipped++;
         continue;
       }
+      names.add(name);
       const c = { ...clone(src), id: controlId(), name, x: src.x + dx, y: src.y + dy, label: src.label === '1P' ? '2P' : src.label };
       if (c.wiring?.mode === 'port') {
         const port = free.shift();
         c.wiring = port ? { mode: 'port', port, order: 'auto' } : { mode: 'none' };
       } else if (c.wiring?.mode !== 'none') c.wiring = { mode: 'none' };
-      this.layout.controls.push(c);
-      created.push(c.id);
+      created.push(c);
     }
+    if (!created.length) return toast(`${skipped === 1 ? 'That control already has a P2 copy' : `All ${skipped} controls already have P2 copies`}`, { kind: 'warn' });
+    this.record();
+    this.layout.controls.push(...created);
     this.commit();
-    this.select(created);
+    this.select(created.map((c) => c.id));
     toast(`Created ${created.length} P2 control${created.length === 1 ? '' : 's'}${skipped ? `; ${skipped} already existed` : ''}`, { kind: 'success' });
   }
 
@@ -572,13 +606,14 @@ export class LayoutView {
   }
 
   startMove() {
-    this.record();
+    this.moveRecorded = false;
     this.moveOrigin = new Map(this.selected().map((c) => [c.id, { x: c.x, y: c.y }]));
   }
 
   moveBy(dx, dy, e) {
     if (!this.moveOrigin) return;
     const snap = this.snap && !e.altKey;
+    const moves = [];
     for (const c of this.selected()) {
       const o = this.moveOrigin.get(c.id);
       if (!o) continue;
@@ -588,19 +623,31 @@ export class LayoutView {
         x = Math.round(x / SNAP) * SNAP;
         y = Math.round(y / SNAP) * SNAP;
       }
-      c.x = Math.round(x);
-      c.y = Math.round(y);
+      x = Math.round(x);
+      y = Math.round(y);
+      if (x !== c.x || y !== c.y) moves.push([c, x, y]);
     }
+    if (!moves.length) return;
+    // One undo step per drag, and none for a click that moves nothing.
+    if (!this.moveRecorded) this.record();
+    this.moveRecorded = true;
+    for (const [c, x, y] of moves) Object.assign(c, { x, y });
     this.commit();
   }
 
   endMove(cancelled) {
-    if (cancelled && this.moveOrigin) {
-      // Nothing moved: drop the undo step we recorded at pointerdown.
-      store.layoutHistory.past.pop();
-      this.renderToolbar();
+    // The browser took the drag away (a scroll, a call): put everything back.
+    if (cancelled && this.moveOrigin && this.moveRecorded) {
+      store.setLayout(store.layoutHistory.past.pop());
     }
     this.moveOrigin = null;
+  }
+
+  /** Undo or redo. A drag that's going on ends here: its controls have been replaced. */
+  history(step) {
+    this.moveOrigin = null;
+    if (step === 'undo') store.undoLayout();
+    else store.redoLayout();
   }
 
   nudge(dx, dy) {
@@ -662,11 +709,11 @@ export class LayoutView {
     if (!mod && isControl(e.target) && /^(Arrow|Enter$| $|Home$|End$|Page)/.test(e.key)) return;
     if (mod && key === 'z') {
       e.preventDefault();
-      return e.shiftKey ? store.redoLayout() : store.undoLayout();
+      return this.history(e.shiftKey ? 'redo' : 'undo');
     }
     if (mod && key === 'y') {
       e.preventDefault();
-      return store.redoLayout();
+      return this.history('redo');
     }
     if (mod && key === 'd') {
       e.preventDefault();

@@ -106,6 +106,18 @@ test('closing the window (goodbye) stops it quickly, but a reload does not', asy
   assert.equal(await exitWithin(app.exited, 2500), 0);
 });
 
+test('closing one of two windows leaves the app running for the other', async () => {
+  const app = launch(['--port', '0'], { RCS_IDLE_MS: '60000' });
+  const url = await app.url();
+  await post(url, 'api/desktop/ping?w=one');
+  await post(url, 'api/desktop/ping?w=two');
+  await post(url, 'api/desktop/bye?w=one');
+  await sleep(1500);
+  assert.equal(app.child.exitCode, null);
+  await post(url, 'api/desktop/bye?w=two');
+  assert.equal(await exitWithin(app.exited, 2500), 0);
+});
+
 test('--no-open keeps running with no window', async () => {
   const app = launch(['--port', '0', '--no-open']);
   const url = await app.url();
@@ -139,6 +151,11 @@ test('--install needs the AppImage', async () => {
   const entry = await fs.readFile(path.join(tmp, 'xdg', 'applications', 'rgb-commander-studio.desktop'), 'utf8');
   assert.match(entry, /^Exec="\/opt\/apps\/RGB Commander.AppImage"$/m);
   assert.ok(await fs.stat(path.join(tmp, 'xdg', 'icons/hicolor/256x256/apps/rgb-commander-studio.png')));
+  // % starts a field code in Exec=, and backslashes are unescaped twice.
+  await launch(['--install'], { APPIMAGE: '/opt/100% $mine/a\\b.AppImage' }).exited;
+  const odd = await fs.readFile(path.join(tmp, 'xdg', 'applications', 'rgb-commander-studio.desktop'), 'utf8');
+  assert.ok(odd.includes(String.raw`Exec="/opt/100%% \\$mine/a\\\\b.AppImage"`), odd);
+  assert.ok(odd.includes(String.raw`TryExec=/opt/100% $mine/a\\b.AppImage`), odd);
   assert.equal(await launch(['--uninstall']).exited, 0);
   await assert.rejects(fs.stat(path.join(tmp, 'xdg', 'applications', 'rgb-commander-studio.desktop')));
 });

@@ -31,14 +31,18 @@ export class ColorStops {
     this.onChange?.(this.colors.map((c) => ({ ...c })));
   }
 
-  setActiveColor(rgb) {
+  /**
+   * `base` is what a slider holds on to from where it started, so going down
+   * to grey or black and back up keeps the colour. Any other edit drops it.
+   */
+  setActiveColor(rgb, base = null) {
+    this.base = base;
     this.colors[this.active] = { r: rgb.r, g: rgb.g, b: rgb.b };
     this.emit();
   }
 
   render() {
-    this.hueBase = null;
-    this.satBase = null;
+    this.base = null;
     clear(this.el);
     const n = this.colors.length;
     this.stopButtons = this.colors.map((c, i) =>
@@ -65,37 +69,40 @@ export class ColorStops {
 
     this.hue = h('input.slider.hue-slider', { type: 'range', min: 0, max: 359, step: 1, 'aria-label': 'Hue of the selected colour' });
     this.hue.addEventListener('input', () => {
-      // Hold saturation and brightness from the start of the drag so rounding can't creep in.
-      if (!this.hueBase) {
+      // Holding saturation and brightness also keeps rounding from creeping in.
+      let base = this.base;
+      if (base?.slider !== 'hue') {
         const { s, v } = rgbToHsv(this.colors[this.active]);
-        this.hueBase = { s: s < 0.05 ? 1 : s, v: v || 255 };
+        base = { slider: 'hue', s: s < 0.05 ? 1 : s, v: v || 255 };
       }
-      this.setActiveColor(hsvToRgb({ h: Number(this.hue.value), ...this.hueBase }));
+      this.setActiveColor(hsvToRgb({ h: Number(this.hue.value), s: base.s, v: base.v }), base);
     });
-    this.hue.addEventListener('change', () => (this.hueBase = null));
     this.hueVal = h('span.field-val');
 
     this.saturation = h('input.slider.saturation-slider', { type: 'range', min: 0, max: 100, step: 1, 'aria-label': 'Saturation of the selected colour' });
     this.saturation.addEventListener('input', () => {
-      // Hold hue and brightness from the start of the drag, so going down to grey and back keeps the hue.
       // Greys have no hue of their own, so they take the hue slider's.
-      if (!this.satBase) {
+      let base = this.base;
+      if (base?.slider !== 'saturation') {
         const { h: hue, s, v } = rgbToHsv(this.colors[this.active]);
-        this.satBase = { h: s < 0.05 ? Number(this.hue.value) : hue, v: v || 255 };
+        base = { slider: 'saturation', h: s < 0.05 ? Number(this.hue.value) : hue, v: v || 255 };
       }
-      this.setActiveColor(hsvToRgb({ ...this.satBase, s: Number(this.saturation.value) / 100 }));
+      this.setActiveColor(hsvToRgb({ h: base.h, s: Number(this.saturation.value) / 100, v: base.v }), base);
     });
-    this.saturation.addEventListener('change', () => (this.satBase = null));
     this.saturationVal = h('span.field-val');
 
     this.brightness = h('input.slider', { type: 'range', min: 0, max: 255, step: 1, 'aria-label': 'Brightness of the selected colour' });
-    this.brightness.addEventListener('input', () => this.setActiveColor(withBrightness(this.colors[this.active], Number(this.brightness.value))));
+    this.brightness.addEventListener('input', () => {
+      const base = this.base?.slider === 'brightness' ? this.base : { slider: 'brightness', rgb: this.colors[this.active] };
+      this.setActiveColor(withBrightness(base.rgb, Number(this.brightness.value)), base);
+    });
     this.brightnessVal = h('span.field-val');
     this.hex = h('input.hex', { type: 'text', maxlength: 7, spellcheck: 'false', 'aria-label': 'Hex value of the selected colour' });
     this.hex.addEventListener('change', () => {
       const rgb = parseHex(this.hex.value);
       if (rgb) this.setActiveColor(rgb);
-      else this.refresh();
+      // Tidy up "f00", or go back to the colour if it wasn't one.
+      this.hex.value = toHex(this.colors[this.active]);
     });
     this.activeLabel = h('span.stop-name');
 
@@ -155,18 +162,19 @@ export class ColorStops {
     const c = this.colors[this.active];
     const hsv = rgbToHsv(c);
     const hue = Math.round(hsv.h) % 360;
-    if (document.activeElement !== this.hue) this.hue.value = String(hue);
-    this.hueVal.textContent = `${document.activeElement === this.hue ? this.hue.value : hue}°`;
-    this.hue.style.setProperty('--track', hueTrack(this.previewMode, this.hueBase?.s ?? hsv.s));
-    const trackHue = this.satBase?.h ?? (hsv.s >= 0.05 ? hsv.h : Number(this.hue.value));
+    const moving = this.base?.slider; // stays where it was dragged to
+    if (moving !== 'hue') this.hue.value = String(moving && !hsv.s ? this.hue.value : hue);
+    this.hueVal.textContent = `${this.hue.value}°`;
+    this.hue.style.setProperty('--track', hueTrack(this.previewMode, moving === 'hue' ? this.base.s : hsv.s));
+    const trackHue = moving === 'saturation' ? this.base.h : hsv.s >= 0.05 ? hsv.h : Number(this.hue.value);
     const sat = Math.round(hsv.s * 100);
-    if (document.activeElement !== this.saturation) this.saturation.value = String(sat);
-    this.saturationVal.textContent = `${document.activeElement === this.saturation ? this.saturation.value : sat}%`;
+    if (moving !== 'saturation') this.saturation.value = String(sat);
+    this.saturationVal.textContent = `${this.saturation.value}%`;
     this.saturation.style.setProperty('--track', saturationTrack(this.previewMode, trackHue));
     const v = Math.max(c.r, c.g, c.b);
-    if (document.activeElement !== this.brightness) this.brightness.value = String(v);
+    if (moving !== 'brightness') this.brightness.value = String(v);
     this.brightnessVal.textContent = `${Math.round((v / 255) * 100)}% · ${v}/255`;
-    const full = isOff(c) ? '#fff' : cssRgb(ledToScreen(withBrightness(c, 255), this.previewMode));
+    const full = cssRgb(ledToScreen(withBrightness(moving === 'brightness' ? this.base.rgb : c, 255), this.previewMode));
     this.brightness.style.setProperty('--track', `linear-gradient(90deg, #000, ${full})`);
     if (document.activeElement !== this.hex) this.hex.value = toHex(c);
     this.activeLabel.textContent = `${describeColor(c)} · ${toTriplet(c)}`;

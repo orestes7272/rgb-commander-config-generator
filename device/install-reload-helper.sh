@@ -25,17 +25,24 @@ if [ ! -d "$RGBA_DIR" ]; then
   echo "No such folder: $RGBA_DIR (is RGBcommander installed?)" >&2
   exit 1
 fi
+# systemd only accepts full paths.
+RGBA_DIR="$(cd "$RGBA_DIR" && pwd)"
 if ! systemctl cat rgbcommander >/dev/null 2>&1; then
   echo "Warning: no rgbcommander systemd service found; the helper restarts 'rgbcommander'." >&2
 fi
 
-sed "s#^PathChanged=.*#PathChanged=$RGBA_DIR#" "$HERE/rgbcommander-reload.path" > /etc/systemd/system/rgbcommander-reload.path
-cp "$HERE/rgbcommander-reload.service" /etc/systemd/system/rgbcommander-reload.service
-systemctl daemon-reload
-systemctl enable --now rgbcommander-reload.path
-echo "Watching $RGBA_DIR; RGBcommander restarts about 10 s after files change."
-
+# Before watching starts, so the change of owner doesn't trigger a restart itself.
 if [ -n "$SYNC_USER" ]; then
   chown -R "$SYNC_USER" "$RGBA_DIR"
   echo "$RGBA_DIR now belongs to $SYNC_USER, so Syncthing can write to it."
 fi
+
+# % starts a specifier in unit files; \, & and # are special to sed here.
+ESCAPED_DIR="$(printf '%s' "$RGBA_DIR" | sed 's/%/%%/g; s/[\\&#]/\\&/g')"
+sed "s#^PathChanged=.*#PathChanged=$ESCAPED_DIR#" "$HERE/rgbcommander-reload.path" > /etc/systemd/system/rgbcommander-reload.path
+cp "$HERE/rgbcommander-reload.service" /etc/systemd/system/rgbcommander-reload.service
+systemctl daemon-reload
+systemctl enable rgbcommander-reload.path
+# restart, not start: a watch that's already running would keep its old folder.
+systemctl restart rgbcommander-reload.path
+echo "Watching $RGBA_DIR; RGBcommander restarts about 10 s after files change."

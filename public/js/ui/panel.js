@@ -286,13 +286,14 @@ export class PanelView {
 
   onDown(e) {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!e.isPrimary) return; // a second finger doesn't start another drag
     const p = this.point(e);
     const paintMode = this.mode === 'paint';
     const hit = this.controlAt(p, { litOnly: paintMode });
     const additive = e.shiftKey || e.ctrlKey || e.metaKey;
     const tool = paintMode ? (e.altKey ? 'pick' : this.getTool()) : 'select';
     this.svg.setPointerCapture(e.pointerId);
-    this.drag = { start: p, last: p, hit, tool, additive, moved: false, touched: new Set() };
+    this.drag = { pointerId: e.pointerId, start: p, last: p, hit, tool, additive, moved: false, touched: new Set() };
 
     if (tool === 'pick') {
       if (hit) this.cb.onPick?.(hit.id);
@@ -330,6 +331,7 @@ export class PanelView {
       return;
     }
     const d = this.drag;
+    if (e.pointerId !== d.pointerId) return;
     if (!d.moved && Math.hypot(p.x - d.start.x, p.y - d.start.y) < 2) return;
     d.moved = true;
     this.hideTooltip();
@@ -368,6 +370,7 @@ export class PanelView {
 
   onUp(e, cancelled = false) {
     const d = this.drag;
+    if (d && e.pointerId !== d.pointerId) return;
     this.drag = null;
     if (this.svg.hasPointerCapture?.(e.pointerId)) this.svg.releasePointerCapture(e.pointerId);
     this.marquee.setAttribute('visibility', 'hidden');

@@ -14,6 +14,7 @@ import { openSnippetsDialog } from '../ui/snippets-dialog.js';
 import { openNewSchemeDialog, openRenameDialog, openSaveAsDialog, importLocalFile } from '../ui/new-scheme-dialog.js';
 import { getControlColor, setControlColor } from '../core/project.js';
 import { mirrorName, playerOf } from '../core/layouts.js';
+import { getBoard } from '../core/boards.js';
 import { scaleColor, sameColor, toTriplet, describeColor, OFF } from '../core/color.js';
 import { projectToRgba } from '../core/project.js';
 
@@ -63,6 +64,8 @@ export class EditorView {
   }
 
   unmount() {
+    this.openTurn = null;
+    this.unsavedDialog?.close();
     this.stop();
     this.unsubs.forEach((u) => u());
     this.picker.destroy();
@@ -71,30 +74,54 @@ export class EditorView {
   }
 
   async open(projectId) {
-    let id = projectId || store.lastProjectId;
-    // No (valid) scheme in the URL or remembered: open the most recently edited one.
-    if (!projectId && !store.projects.some((p) => p.id === id)) id = store.projects[0]?.id;
-    const exists = id && store.projects.some((p) => p.id === id);
-    if (projectId && !exists) toast('That scheme no longer exists', { kind: 'warn' });
+    // Clicking another scheme (or leaving) while this one loads makes this call stale.
+    const turn = (this.openTurn = {});
+    const asked = location.hash;
+    const known = (id) => store.projects.some((p) => p.id === id);
+    this.unsavedDialog?.close(); // it asked about leaving for somewhere else
     this.stop();
     this.toggleSidebar(false);
-    if (exists && store.project && store.project.id !== id && !(await this.resolveUnsaved())) {
-      // Stay on the unsaved scheme.
-      history.replaceState(null, '', `#/editor/${store.project.id}`);
-    } else if (exists) {
-      try {
-        await store.openProject(id);
-        if (!projectId) history.replaceState(null, '', `#/editor/${id}`);
-      } catch (err) {
-        errorToast(err, 'Could not open the scheme');
+
+    let id = projectId || store.lastProjectId;
+    if (projectId && !known(id)) {
+      // It may have been made in another browser since the list was loaded.
+      await store.refreshProjects().catch(() => {});
+      if (turn !== this.openTurn) return;
+      if (!known(id)) {
+        toast('That scheme no longer exists', { kind: 'warn' });
+        id = store.project?.id;
       }
-    } else if (store.project) {
-      store.closeProject();
+    } else if (!known(id)) {
+      // Nothing (valid) remembered: open the most recently edited one.
+      id = store.projects[0]?.id;
     }
+
+    const target = known(id) ? id : null;
+    if ((store.project?.id ?? null) !== target) {
+      const leave = !store.project || (await this.resolveUnsaved());
+      if (turn !== this.openTurn) return;
+      try {
+        if (leave && target) await store.openProject(target, { discard: leave === 'discard' });
+        else if (leave) store.closeProject();
+      } catch (err) {
+        if (turn === this.openTurn) errorToast(err, 'Could not open the scheme');
+      }
+      if (turn !== this.openTurn) return;
+      if (leave && store.project) this.checkBoard();
+    }
+    // The address follows what's on screen, e.g. after choosing to stay with unsaved changes.
+    const hash = store.project ? `#/editor/${store.project.id}` : '#/editor';
+    if (location.hash === asked && asked !== hash) history.replaceState(null, '', hash);
     this.renderLayout();
     this.renderHead();
-    this.renderSchemeList();
     this.showFrame();
+  }
+
+  /** A scheme keeps the pin count of the board it was made for. */
+  checkBoard() {
+    const [made, now] = [getBoard(store.project.board), store.board];
+    if (made.id === now.id) return;
+    toast(`“${store.project.name}” was made for the ${made.name} (${made.pinCount} pins), but the panel layout is set to the ${now.name}. Buttons wired to pins it doesn’t have stay dark.`, { kind: 'warn', timeout: 8000 });
   }
 
   // --- sidebar ----------------------------------------------------------------
@@ -262,13 +289,18 @@ export class EditorView {
     const ids = store.sortedProjects().map((p) => p.id);
     const to = ids.indexOf(id) + (e.key === 'ArrowUp' ? -1 : 1);
     if (to < 0 || to >= ids.length) return;
-    const switched = store.moveScheme(id, to);
+    const moved = this.moveScheme(id, to);
     this.list.querySelector(`[data-id="${id}"] a`)?.focus();
-    this.announceSort(await switched);
+    await moved;
   }
 
-  announceSort(switched) {
-    if (switched) toast('Switched to your own order. Pick another sort from the ↕ menu any time.', { timeout: 4000 });
+  async moveScheme(id, to) {
+    try {
+      const switched = await store.moveScheme(id, to);
+      if (switched) toast('Switched to your own order. Pick another sort from the ↕ menu any time.', { timeout: 4000 });
+    } catch (err) {
+      errorToast(err, 'Could not save the order');
+    }
   }
 
   /** Drag a scheme by its grip; the others slide out of the way. */
@@ -306,7 +338,8 @@ export class EditorView {
         el.style.transform = final === i ? '' : `translateY(${(final - i) * slot}px)`;
       });
     };
-    const end = async () => {
+    const end = (ev) => {
+      if (ev.type === 'pointercancel') to = from; // the browser took the drag away
       grip.removeEventListener('pointermove', move);
       grip.removeEventListener('pointerup', end);
       grip.removeEventListener('pointercancel', end);
@@ -314,7 +347,7 @@ export class EditorView {
       li.classList.remove('dragging');
       this.list.classList.remove('reordering');
       this.reordering = false;
-      if (to !== from) this.announceSort(await store.moveScheme(id, to));
+      if (to !== from) this.moveScheme(id, to);
       else if (this.listStale) this.renderSchemeList();
       this.listStale = false;
     };
@@ -359,7 +392,7 @@ export class EditorView {
     this.groupBar = h('div.group-bar', { role: 'group', 'aria-label': 'Quick select' });
     this.undoBtn = iconButton('undo', { title: 'Undo', kbd: 'Ctrl+Z', onclick: () => store.undo() });
     this.redoBtn = iconButton('redo', { title: 'Redo', kbd: 'Ctrl+Shift+Z', onclick: () => store.redo() });
-    this.portsBtn = h('button.btn.small.toggle', { type: 'button', title: 'Show LED port numbers on the panel', onclick: () => store.saveSettings({ showPorts: !store.settings.showPorts }) }, icon('hash', { size: 15 }), h('span', 'Ports'));
+    this.portsBtn = h('button.btn.small.toggle', { type: 'button', title: 'Show LED port numbers on the panel', onclick: () => store.saveSettings({ showPorts: !store.settings.showPorts }).catch((err) => errorToast(err, 'Could not save the setting')) }, icon('hash', { size: 15 }), h('span', 'Ports'));
     this.unsubs.push(store.on('history', () => this.renderHistory()));
     const toolbar = h(
       'div.toolbar',
@@ -397,13 +430,13 @@ export class EditorView {
           store.rememberColor();
         },
         onPick: (id) => this.pickFrom(id),
-        onDoubleClick: (id) => this.selectSameColor(id),
+        onDoubleClick: (id) => store.tool === 'select' && this.selectSameColor(id),
         describe: (c) => this.describeControl(c),
       },
     });
     this.stage = h('div.stage', this.panel.el);
     this.empty = h('div.empty-state');
-    this.timeline = new Timeline({ onPlayToggle: () => this.togglePlay(), onEffects: () => (this.stop(), openEffectsDialog()) });
+    this.timeline = new Timeline({ onPlayToggle: () => this.togglePlay(), onEffects: () => (this.stop(), openEffectsDialog()), onEdit: () => this.stop() });
     this.workspace.replaceChildren(this.head, toolbar, this.stage, this.empty, this.timeline.el);
     this.renderTools();
     this.renderHistory();
@@ -458,7 +491,7 @@ export class EditorView {
     this.workspace.classList.toggle('no-project', !p);
     this.stage.hidden = !p;
     this.empty.hidden = Boolean(p);
-    this.publishBtn.disabled = !p;
+    this.publishBtn.disabled = !p || Boolean(this.publishing);
     this.moreBtn.disabled = !p;
     if (!p) {
       this.renderEmpty();
@@ -498,7 +531,7 @@ export class EditorView {
   async save() {
     if (!store.project) return;
     await store.flushSave();
-    if (store.saveState === 'saved') toast('Saved', { kind: 'success', timeout: 1200 });
+    if (!store.unsaved) toast('Saved', { kind: 'success', timeout: 1200 });
   }
 
   saveAs() {
@@ -508,25 +541,30 @@ export class EditorView {
   }
 
   /**
-   * Before switching away from a scheme with autosave off: save, discard or
-   * stay. Resolves true when it's fine to move on.
+   * Before leaving the open scheme: save it, or ask what to do when autosave is
+   * off or doesn't work. Resolves true when everything is saved, 'discard' when
+   * the changes may go, and false to stay.
    */
   async resolveUnsaved() {
-    if (store.autosave || !store.unsaved) return true;
-    const choice = await openDialog({
+    await store.autoFlush();
+    await this.conflictDialog;
+    if (!store.unsaved) return true;
+    this.unsavedDialog = openDialog({
       title: 'Save your changes?',
       size: 'sm',
-      body: h('p', `“${store.project.name}” has changes that haven’t been saved.`),
+      body: h('p', store.autosave ? `“${store.project.name}” has changes that couldn’t be saved: ${store.saveError.message}` : `“${store.project.name}” has changes that haven’t been saved.`),
       actions: [
         { label: 'Cancel', value: 'cancel', kind: 'ghost' },
         { label: 'Discard', value: 'discard', kind: 'danger' },
-        { label: 'Save', value: 'save', kind: 'primary' },
+        { label: store.autosave ? 'Try again' : 'Save', value: 'save', kind: 'primary' },
       ],
-    }).result;
-    if (choice === 'discard') return true;
+    });
+    const choice = await this.unsavedDialog.result;
+    if (choice === 'discard') return 'discard';
     if (choice !== 'save') return false;
     await store.flushSave();
-    return store.saveState === 'saved';
+    await this.conflictDialog;
+    return !store.unsaved;
   }
 
   renderEmpty() {
@@ -614,7 +652,8 @@ export class EditorView {
         .filter((c) => c.pins && playerOf(c.name) === from)
         .map((c) => [c, store.controls.find((d) => d.pins && d.name === mirrorName(c.name))])
         .filter(([, d]) => d);
-      if (!pairs.length) return toast(`No P${from}_… buttons with a matching P${to}_… name`, { kind: 'warn' });
+      if (!pairs.length) return toast(`No P${from}_… buttons with a matching P${to || 2}_… name`, { kind: 'warn' });
+      this.stop();
       store.changeFrames(() => {
         for (const f of store.targetFrames()) {
           const src = f.pins.slice();
@@ -647,9 +686,11 @@ export class EditorView {
   }
 
   async duplicate() {
+    const leave = await this.resolveUnsaved();
+    if (!leave || !store.project) return;
     try {
-      await store.flushSave();
       const res = await api.duplicateProject(store.project.id);
+      if (leave === 'discard') store.dropEdits();
       await store.refreshProjects();
       location.hash = `#/editor/${res.project.id}`;
       toast(`Created “${res.project.name}”`, { kind: 'success' });
@@ -660,7 +701,12 @@ export class EditorView {
 
   download() {
     const p = store.project;
-    const text = projectToRgba(p, { eol: store.settings.eol === 'lf' ? '\n' : '\r\n' });
+    let text;
+    try {
+      text = projectToRgba(p, { eol: store.settings.eol === 'lf' ? '\n' : '\r\n' });
+    } catch (err) {
+      return errorToast(err, 'Download failed');
+    }
     const url = URL.createObjectURL(new Blob([text], { type: 'application/xml' }));
     const a = h('a', { href: url, download: `${p.fileName}.rgba` });
     document.body.append(a);
@@ -680,23 +726,41 @@ export class EditorView {
     });
     if (!ok) return;
     try {
-      store.scheduleSave.cancel();
+      // A save that's on its way would arrive after the scheme is gone.
+      await store.settleSave();
       await api.deleteProject(p.id, withFile.checked);
-      store.closeProject();
-      await store.refreshProjects();
+      if (store.project?.id === p.id) store.closeProject();
+      store.projects = store.projects.filter((x) => x.id !== p.id);
+      await store.refreshProjects().catch(() => store.emit('projects'));
       const next = store.projects[0];
       location.hash = next ? `#/editor/${next.id}` : '#/editor';
       toast(`Deleted “${p.name}”`, { kind: 'success' });
     } catch (err) {
+      if (store.autosave && store.unsaved) store.scheduleSave();
       errorToast(err, 'Delete failed');
     }
   }
 
-  async publish(overwrite = false) {
-    if (!store.project) return;
+  async publish() {
+    if (!store.project || this.publishing) return;
+    const { id, fileName } = store.project;
+    this.publishing = true;
     this.publishBtn.disabled = true;
     try {
-      const res = await store.publish({ overwrite });
+      let res;
+      try {
+        res = await store.publish();
+      } catch (err) {
+        if (err.code !== 'exists') throw err;
+        const ok = await confirmDialog({
+          title: `Replace ${fileName}.rgba?`,
+          message: 'A file with this name is already in the output folder and wasn’t written by this scheme. Publishing replaces it on the cabinet too. A backup of the current file is kept in the app’s data folder.',
+          confirm: 'Replace file',
+          danger: true,
+        });
+        if (!ok || store.project?.id !== id) return;
+        res = await store.publish({ overwrite: true });
+      }
       toast(
         h(
           'div',
@@ -707,16 +771,10 @@ export class EditorView {
         { kind: 'success', timeout: 7000 },
       );
     } catch (err) {
-      if (err.code === 'exists') {
-        const ok = await confirmDialog({
-          title: `Replace ${store.project.fileName}.rgba?`,
-          message: 'A file with this name is already in the output folder and wasn’t written by this scheme. Publishing replaces it on the cabinet too. A backup of the current file is kept in the app’s data folder.',
-          confirm: 'Replace file',
-          danger: true,
-        });
-        if (ok) return this.publish(true);
-      } else errorToast(err, 'Publish failed');
+      // After a conflict there's already a dialog asking which version to keep.
+      if (err.code !== 'conflict') errorToast(err, 'Publish failed');
     } finally {
+      this.publishing = false;
       this.publishBtn.disabled = !store.project;
     }
   }
@@ -776,11 +834,13 @@ export class EditorView {
     }
     if (mod && key === 'c' && store.primary) {
       const rgb = store.colorOf(store.primary);
+      if (!rgb) return;
       this.clipboard = { r: rgb.r, g: rgb.g, b: rgb.b };
       return toast(`Copied ${toTriplet(rgb)}`, { timeout: 1200 });
     }
     if (mod && key === 'v' && this.clipboard && store.selection.size) {
       e.preventDefault();
+      this.stop();
       store.setBrush(this.clipboard);
       return store.paint([...store.selection], this.clipboard);
     }
@@ -830,7 +890,14 @@ export class EditorView {
 
   // --- save problems ----------------------------------------------------------------
 
-  async onConflict() {
+  onConflict() {
+    // One question at a time, however many saves run into it.
+    this.conflictDialog ??= this.askConflict().finally(() => (this.conflictDialog = null));
+  }
+
+  /** Closing the dialog without choosing keeps the edits, still unsaved. */
+  async askConflict() {
+    const { id } = store.project;
     const choice = await openDialog({
       title: 'This scheme changed somewhere else',
       size: 'sm',
@@ -840,14 +907,13 @@ export class EditorView {
         { label: 'Keep mine', value: 'mine', kind: 'primary' },
       ],
     }).result;
-    const id = store.project.id;
-    if (choice === 'mine') {
-      await store.forceSave().catch((err) => errorToast(err, 'Save failed'));
-    } else {
-      store.project = null;
-      await store.openProject(id);
-      this.renderHead();
-      this.showFrame();
+    if (!choice || store.project?.id !== id) return;
+    try {
+      if (choice === 'mine') return await store.forceSave();
+      this.stop();
+      await store.reloadProject();
+    } catch (err) {
+      errorToast(err, choice === 'mine' ? 'Save failed' : 'Could not load the other version');
     }
   }
 

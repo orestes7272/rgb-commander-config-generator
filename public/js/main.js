@@ -5,6 +5,7 @@ import { LayoutView } from './views/layout.js';
 import { FilesView } from './views/files.js';
 import { SettingsView } from './views/settings.js';
 import { closeMenu } from './ui/menu.js';
+import { errorToast } from './ui/dialogs.js';
 
 const root = document.getElementById('app');
 const nav = document.getElementById('nav');
@@ -47,21 +48,40 @@ function renderNav(active) {
   );
 }
 
+/** "#/editor/p_abc" -> ['editor', 'p_abc']. Anything unknown means the editor. */
+function parseHash() {
+  const [, name, arg] = (location.hash || '#/editor').split('/');
+  let decoded = null;
+  try {
+    decoded = arg ? decodeURIComponent(arg) : null;
+  } catch {
+    // a mangled link: open the view without its argument
+  }
+  return [Object.hasOwn(VIEWS, name) ? name : 'editor', decoded];
+}
+
+let routeTurn = 0;
+
 async function route() {
+  const turn = ++routeTurn;
   closeMenu();
-  const [, name = 'editor', arg] = (location.hash || '#/editor').split('/');
-  const viewName = VIEWS[name] ? name : 'editor';
+  const [viewName, arg] = parseHash();
   if (current && currentName === viewName && viewName === 'editor') {
-    await current.open(arg ? decodeURIComponent(arg) : null);
+    await current.open(arg);
+    if (turn !== routeTurn) return;
     renderNav(viewName);
+    document.body.dataset.view = viewName;
     return;
   }
-  if (currentName === 'editor' || currentName === 'layout') await store.autoFlush().catch(() => {});
+  if (currentName === 'editor') await store.autoFlush().catch(() => {});
+  // Clicked on to somewhere else while saving: that click's own call takes it from here.
+  if (turn !== routeTurn) return;
   current?.unmount?.();
   current = VIEWS[viewName]();
   currentName = viewName;
   renderNav(viewName);
-  await current.mount(root, arg ? decodeURIComponent(arg) : null);
+  await current.mount(root, arg);
+  if (turn !== routeTurn) return;
   document.body.dataset.view = viewName;
   // Folder permissions can be fixed while the app is open, so re-check on navigation.
   store.refreshInfo().catch(() => {});
@@ -69,10 +89,12 @@ async function route() {
 
 /** The desktop app quits once its window stops checking in. */
 function startHeartbeat() {
-  const ping = () => fetch('api/desktop/ping', { method: 'POST' }).catch(() => {});
+  // Names this window, so closing it doesn't stop the app while another one is open.
+  const id = Math.random().toString(36).slice(2);
+  const ping = () => fetch(`api/desktop/ping?w=${id}`, { method: 'POST' }).catch(() => {});
   ping();
   setInterval(ping, 5000);
-  window.addEventListener('pagehide', () => navigator.sendBeacon('api/desktop/bye'));
+  window.addEventListener('pagehide', () => navigator.sendBeacon(`api/desktop/bye?w=${id}`));
 }
 
 async function boot() {
@@ -94,20 +116,31 @@ async function boot() {
   window.addEventListener('hashchange', route);
   store.on('project', () => renderNav(currentName));
   store.on('info', () => renderNav(currentName));
+  // Reported here because leaving the layout view saves it too.
+  let layoutErrorAt = -Infinity;
+  store.on('layout-error', () => {
+    if (performance.now() - layoutErrorAt < 10000) return;
+    layoutErrorAt = performance.now();
+    errorToast(store.layoutError, 'The panel layout is not being saved');
+  });
   if (store.info.desktop) startHeartbeat();
   await route();
 }
 
 window.addEventListener('beforeunload', (e) => {
-  if (store.saveState === 'dirty' || store.saveState === 'saving') {
+  // Also after a failed save, when the edits only exist in this tab.
+  if (store.unsaved || store.layoutUnsaved) {
     store.autoFlush();
+    store.flushLayout();
     e.preventDefault();
     e.returnValue = '';
   }
 });
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'hidden') store.autoFlush().catch(() => {});
+  if (document.visibilityState !== 'hidden') return;
+  store.autoFlush().catch(() => {});
+  store.flushLayout();
 });
 
 // Mouse clicks shouldn't leave buttons focused: Space/Enter would re-trigger them

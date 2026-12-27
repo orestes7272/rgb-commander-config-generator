@@ -1,16 +1,12 @@
-import { h, icon, clear } from '../dom.js';
+import { h, icon, clear, copyText } from '../dom.js';
 import { store } from '../store.js';
 import { openDialog, toast } from './dialogs.js';
 import { ledboardSnippet, animationUsageSnippet, coloursSnippet } from '../core/snippets.js';
 
 function codeBlock(text, label) {
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      toast(`${label} copied`, { kind: 'success', timeout: 1800 });
-    } catch {
-      toast('Copy failed; select the text and copy it manually', { kind: 'warn' });
-    }
+    if (await copyText(text)) toast(`${label} copied`, { kind: 'success', timeout: 1800 });
+    else toast('Copy failed; select the text and copy it manually', { kind: 'warn' });
   };
   return h('div.code-block', h('pre', h('code', text)), h('button.btn.small.copy-btn', { type: 'button', onclick: copy }, icon('copy', { size: 14 }), h('span', 'Copy')));
 }

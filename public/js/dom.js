@@ -135,24 +135,56 @@ export function iconButton(name, { label, title, onclick, cls = '', kbd, disable
   );
 }
 
+/** Run `rebuild`, which replaces what's in `root`, and put the keyboard focus back on the same field. */
+export function keepFocus(root, rebuild) {
+  const fields = () => [...root.querySelectorAll('input, select, button')];
+  const at = fields().indexOf(document.activeElement);
+  rebuild();
+  if (at >= 0) fields()[at]?.focus({ preventScroll: true });
+}
+
 export function debounce(fn, ms) {
   let t;
   const wrapped = (...args) => {
     clearTimeout(t);
     t = setTimeout(() => fn(...args), ms);
   };
-  wrapped.flush = (...args) => {
-    clearTimeout(t);
-    return fn(...args);
-  };
   wrapped.cancel = () => clearTimeout(t);
   return wrapped;
+}
+
+/** Copy text to the clipboard. Resolves false when the browser won't allow it. */
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    // Browsers only offer that over HTTPS or on localhost, and the app usually
+    // runs on plain http://tower:8080, so fall back to copying a selection.
+  }
+  const focused = document.activeElement;
+  const area = h('textarea', { readonly: true, 'aria-hidden': 'true', style: { position: 'fixed', top: '0', opacity: '0' } });
+  area.value = text;
+  // An open dialog makes everything outside it inert, so the text has to be inside.
+  ([...document.querySelectorAll('dialog[open]')].at(-1) || document.body).append(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand('copy');
+  } catch {
+    // not supported either
+  }
+  area.remove();
+  focused?.focus?.({ preventScroll: true });
+  return copied;
 }
 
 export function formatMs(ms) {
   if (ms < 1000) return `${Math.round(ms)} ms`;
   const s = ms / 1000;
-  return s < 60 ? `${s.toFixed(s < 10 ? 2 : 1)} s` : `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  if (s < 59.95) return `${s.toFixed(s < 9.995 ? 2 : 1)} s`;
+  const whole = Math.round(s); // rounded first, or 119.6 s would read "1m 60s"
+  return `${Math.floor(whole / 60)}m ${whole % 60}s`;
 }
 
 export function timeAgo(iso) {

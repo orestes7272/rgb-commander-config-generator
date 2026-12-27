@@ -1793,8 +1793,14 @@ dl.shortcuts dd {
 .toasts {
   position: fixed;
   z-index: 2000;
-  right: 16px;
-  bottom: 16px;
+  inset: auto 16px 16px auto;
+  /* It's a popover, so undo the browser's popover box. */
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  overflow: visible;
   display: flex;
   flex-direction: column;
   gap: 8px;

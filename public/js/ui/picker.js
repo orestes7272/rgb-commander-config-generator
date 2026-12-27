@@ -1,4 +1,4 @@
-import { h, icon, clear } from '../dom.js';
+import { h, icon, clear, copyText } from '../dom.js';
 import { store } from '../store.js';
 import {
   rgbToHsv,
@@ -31,7 +31,7 @@ export class ColorPicker {
     this.unsubs = [
       store.on('color', () => this.syncFromStore()),
       store.on('selection', () => this.renderTarget()),
-      store.on('frame', () => this.renderChips()),
+      store.on('frame', () => (this.renderChips(), this.renderTarget())),
       store.on('layout', () => this.renderChips()),
       store.on('recent', () => this.renderRecent()),
       store.on('settings', () => this.refresh()),
@@ -66,7 +66,6 @@ export class ColorPicker {
       if (!this.hsv.v) this.hsv.v = this.lastV;
       this.commitColor(hsvToRgb(this.hsv), 'hue', { shift: this.hsv.h - this.hueStart });
     });
-    this.hue.addEventListener('change', () => (this.hueStart = null));
 
     // Saturation alone, from white (0%) to full colour (100%). With several
     // buttons selected, each keeps its own hue and brightness.
@@ -100,10 +99,13 @@ export class ColorPicker {
       const num = h('input.num', { type: 'number', min: 0, max: 255, step: 1, 'aria-label': `${ch.toUpperCase()} value` });
       this.bindSlider(slider, () => this.setChannel(ch, Number(slider.value)));
       num.addEventListener('change', () => {
-        store.beginGesture();
-        this.setChannel(ch, clampByte(num.value));
-        store.endGesture();
-        store.rememberColor();
+        if (num.value) {
+          store.beginGesture();
+          this.setChannel(ch, clampByte(num.value));
+          store.endGesture();
+          store.rememberColor();
+        }
+        num.value = String(store.color[ch]); // 300 was taken as 255
       });
       this.channels[ch] = { slider, num };
       return h('div.channel-row', h('span.ch-label', ch.toUpperCase()), slider, num);
@@ -112,8 +114,8 @@ export class ColorPicker {
     this.hex = h('input.hex', { type: 'text', spellcheck: 'false', maxlength: 7, 'aria-label': 'Hex value (LED values)' });
     this.hex.addEventListener('change', () => {
       const rgb = parseHex(this.hex.value);
-      if (!rgb) return this.refresh();
-      this.pick(rgb, { exact: true });
+      if (rgb) this.pick(rgb, { exact: true });
+      this.hex.value = toHex(store.color);
     });
 
     this.swatches = h('div.swatches');
@@ -158,11 +160,16 @@ export class ColorPicker {
       }
       onInput();
     });
-    slider.addEventListener('change', () => {
+    const end = () => {
+      if (!this.sliding) return;
       this.sliding = false;
+      this.hueStart = null;
       store.endGesture();
       store.rememberColor();
-    });
+    };
+    slider.addEventListener('change', end);
+    // Not every browser sends 'change' when a drag ends where it started.
+    slider.addEventListener('pointerup', () => setTimeout(end));
   }
 
   bindWheel(wrap) {
@@ -218,7 +225,7 @@ export class ColorPicker {
         this.hsv = { h: hsv.s ? hsv.h : this.hsv.h, s: hsv.s, v: hsv.v };
       }
       if (this.hsv.v) this.lastV = this.hsv.v;
-    }
+    } else this.hsv.v = 0;
     store.beginGesture();
     this.commitColor(next, 'set');
     store.endGesture();
@@ -246,12 +253,8 @@ export class ColorPicker {
 
   async copyTriplet() {
     const text = toTriplet(store.color);
-    try {
-      await navigator.clipboard.writeText(text);
-      toast(`Copied ${text}`, { kind: 'success', timeout: 1800 });
-    } catch {
-      toast(text, { timeout: 3000 });
-    }
+    if (await copyText(text)) toast(`Copied ${text}`, { kind: 'success', timeout: 1800 });
+    else toast(text, { timeout: 3000 });
   }
 
   // --- rendering ------------------------------------------------------------------

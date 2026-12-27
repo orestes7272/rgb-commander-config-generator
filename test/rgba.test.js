@@ -8,6 +8,7 @@ import {
   expandToPins,
   validateFileName,
   suggestFileName,
+  copyFileName,
   contentHash,
   RgbaError,
 } from '../public/js/core/rgba.js';
@@ -105,4 +106,22 @@ test('content hash ignores formatting', () => {
   const reformatted = parseRgba(serializeRgba(frames, { eol: '\n' })).frames;
   assert.equal(contentHash(frames, 96), contentHash(reformatted, 96));
   assert.notEqual(contentHash(frames, 96), contentHash([{ ...frames[0], delay: 201 }], 96));
+});
+
+test('suggested file names are always usable', () => {
+  assert.equal(validateFileName(suggestFileName('Static', '')), null, 'reserved words are avoided');
+  assert.equal(validateFileName(suggestFileName('x'.repeat(200), 'custom_')), null, 'and so are names that are too long');
+});
+
+test('copy names stay unique at the length limit', () => {
+  assert.equal(copyFileName('blue', new Set()), 'blue_copy');
+  assert.equal(copyFileName('blue', new Set(['blue_copy', 'blue_copy2'])), 'blue_copy3');
+  const long = 'x'.repeat(80);
+  const taken = new Set([long]);
+  for (let i = 0; i < 12; i++) {
+    const name = copyFileName(long, taken);
+    assert.equal(validateFileName(name), null);
+    assert.ok(!taken.has(name));
+    taken.add(name);
+  }
 });

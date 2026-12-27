@@ -81,11 +81,21 @@ export async function readJsonBody(req, limit = 8 * 1024 * 1024) {
   }
   const text = Buffer.concat(chunks).toString('utf8');
   if (!text) return {};
+  let body;
   try {
-    return JSON.parse(text);
+    body = JSON.parse(text);
   } catch {
     throw new HttpError(400, 'Request body is not valid JSON');
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'Request body must be a JSON object');
+  return body;
+}
+
+/** Content-Disposition for a download, with a plain ASCII fallback for names that need encoding. */
+export function attachment(fileName) {
+  const ascii = fileName.replace(/[^\x20-\x7e]|["\\%]/g, '_');
+  const encoded = encodeURIComponent(fileName).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
 /** Reject state-changing requests sent from other sites (CSRF on a LAN app). */

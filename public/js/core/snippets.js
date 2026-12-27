@@ -65,7 +65,10 @@ export function coloursSnippet(layout, framePins, fileName) {
   const prefix = camel(fileName);
   const controlLines = [];
   for (const c of controls) {
-    const rgb = getControlColor(framePins, c.pins);
+    let rgb = getControlColor(framePins, c.pins);
+    // <control pin="5,5,5"> writes R, G and B to the same pin, so a single-colour
+    // LED needs its brightness in all three, whatever colour the LED is.
+    if (c.pins.single) rgb = { r: rgb.level, g: rgb.level, b: rgb.level };
     const key = `${rgb.r},${rgb.g},${rgb.b}`;
     let colour = known.get(key);
     if (!colour) {

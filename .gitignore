@@ -4,3 +4,5 @@ node_modules/
 .DS_Store
 build/
 dist/
+# Local game ROMs and a ROM-hack build kit; nothing to do with the app.
+roms/

@@ -1,10 +1,10 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Router, HttpError, send, readJsonBody } from './http.js';
-import { readJson, writeJson, readText, writeFileAtomic, backupFile } from './storage.js';
+import { Router, HttpError, send, readJsonBody, attachment } from './http.js';
+import { readJson, writeJson, readText, writeFileAtomic, backupFile, createLocks, exists } from './storage.js';
 import { isWritable, canWrite, ownerOf, currentUser } from './system.js';
-import { parseRgba, validateFileName, suggestFileName, expandToPins, prettyName } from '../public/js/core/rgba.js';
+import { parseRgba, validateFileName, suggestFileName, copyFileName, expandToPins, prettyName } from '../public/js/core/rgba.js';
 import { getBoard } from '../public/js/core/boards.js';
 import { buildTemplate, sanitizeLayout, DEFAULT_TEMPLATE } from '../public/js/core/layouts.js';
 import {
@@ -78,6 +78,9 @@ export function createApi(config, hooks = {}) {
   const backupsDir = path.join(config.dataDir, 'backups');
   const settingsFile = path.join(config.dataDir, 'settings.json');
   const layoutFile = path.join(config.dataDir, 'layout.json');
+  // Held around every read-change-write of a scheme, the settings or the layout.
+  // Read the request body before taking one, so a slow client can't block others.
+  const lock = createLocks();
 
   const getSettings = async () => ({ ...DEFAULT_SETTINGS, ...(await readJson(settingsFile, {})) });
   const eolOf = (settings) => (settings.eol === 'lf' ? '\n' : '\r\n');
@@ -107,24 +110,30 @@ export function createApi(config, hooks = {}) {
     return dir;
   }
 
-  async function getLayout() {
-    const stored = await readJson(layoutFile);
-    if (stored) {
-      try {
-        return sanitizeLayout(stored);
-      } catch {
-        // fall through to a fresh template
+  const getLayout = () =>
+    lock('layout', async () => {
+      const text = await readText(layoutFile);
+      if (text !== null) {
+        try {
+          return sanitizeLayout(JSON.parse(text));
+        } catch (err) {
+          // Start from a fresh template, but never throw away what was there.
+          const aside = path.join(config.dataDir, 'layout.invalid.json');
+          await writeFileAtomic(aside, text);
+          console.warn(`${layoutFile} can't be used (${err.message}). Kept a copy as ${aside} and started a new layout.`);
+        }
       }
-    }
-    const layout = buildTemplate(DEFAULT_TEMPLATE);
-    await writeJson(layoutFile, layout);
-    return layout;
-  }
+      const layout = buildTemplate(DEFAULT_TEMPLATE);
+      await writeJson(layoutFile, layout);
+      return layout;
+    });
 
   const projectFile = (id) => {
     if (!PROJECT_ID.test(id)) throw new HttpError(404, 'Scheme not found');
     return path.join(projectsDir, `${id}.json`);
   };
+
+  const lockProject = (id, task) => lock(`project:${id}`, task);
 
   async function loadProject(id) {
     const project = await readJson(projectFile(id));
@@ -137,14 +146,21 @@ export function createApi(config, hooks = {}) {
     for (const entry of await fs.readdir(projectsDir)) {
       if (!entry.endsWith('.json') || entry.startsWith('.')) continue;
       const p = await readJson(path.join(projectsDir, entry)).catch(() => null);
-      if (p?.id && Array.isArray(p.frames)) out.push(p);
+      if (p?.id && Array.isArray(p.frames?.[0]?.pins)) out.push(p);
     }
     return out.sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
   }
 
   /** How a scheme relates to the file of the same name in the output folder. */
   async function statusOf(project, dir) {
-    const text = await readText(await outputFile(project.fileName, dir));
+    let text;
+    try {
+      text = await readText(await outputFile(project.fileName, dir));
+    } catch {
+      // Something is there but can't be read (another user's file, a folder). That
+      // mustn't take the whole scheme list down, and it isn't ours either way.
+      return 'foreign';
+    }
     if (text === null) return 'unpublished';
     const onDisk = fileHash(text, project.board);
     if (onDisk === projectHash(project)) return 'published';
@@ -203,17 +219,21 @@ export function createApi(config, hooks = {}) {
   router.add('GET', '/api/settings', getSettings);
   router.add('PUT', '/api/settings', async ({ req }) => {
     const body = await readJsonBody(req);
-    const current = await getSettings();
-    const next = sanitizeSettings(body, current);
-    // The whole settings object comes back on every save; only check the folder when it changed.
-    if (body.outputDir !== undefined && body.outputDir !== current.outputDir) next.outputDir = await checkOutputDir(body.outputDir);
-    await writeJson(settingsFile, next);
-    return next;
+    return lock('settings', async () => {
+      const current = await getSettings();
+      const next = sanitizeSettings(body, current);
+      // A client may send the whole settings object back; only check the folder when it changed.
+      if (body.outputDir !== undefined && body.outputDir !== current.outputDir) next.outputDir = await checkOutputDir(body.outputDir);
+      await writeJson(settingsFile, next);
+      return next;
+    });
   });
 
   if (hooks.onPing) {
-    router.add('POST', '/api/desktop/ping', async () => (hooks.onPing(), { ok: true }));
-    router.add('POST', '/api/desktop/bye', async () => (hooks.onBye?.(), { ok: true }));
+    // ?w= tells the app's windows apart, so closing one doesn't end the others.
+    const windowId = (query) => (query.get('w') || '').slice(0, 40);
+    router.add('POST', '/api/desktop/ping', async ({ query }) => (hooks.onPing(windowId(query)), { ok: true }));
+    router.add('POST', '/api/desktop/bye', async ({ query }) => (hooks.onBye?.(windowId(query)), { ok: true }));
   }
 
   router.add('GET', '/api/layout', getLayout);
@@ -225,7 +245,7 @@ export function createApi(config, hooks = {}) {
       if (err instanceof HttpError) throw err;
       throw new HttpError(400, err.message);
     }
-    await writeJson(layoutFile, layout);
+    await lock('layout', () => writeJson(layoutFile, layout));
     return layout;
   });
 
@@ -250,46 +270,54 @@ export function createApi(config, hooks = {}) {
   });
 
   router.add('PUT', '/api/projects/:id', async ({ req, params, query }) => {
-    const stored = await loadProject(params.id);
     const body = await readJsonBody(req);
-    if (body.rev !== undefined && body.rev !== stored.rev && query.get('force') !== '1') {
-      throw new HttpError(409, 'This scheme was changed somewhere else (another browser tab?)', { code: 'conflict', project: stored });
-    }
-    let clean;
-    try {
-      clean = sanitizeProject(body);
-    } catch (err) {
-      throw new HttpError(400, err.message);
-    }
-    const project = { ...stored, ...clean, id: stored.id, updatedAt: new Date().toISOString(), rev: (stored.rev || 0) + 1 };
-    await writeJson(projectFile(project.id), project);
+    const project = await lockProject(params.id, async () => {
+      const stored = await loadProject(params.id);
+      if (body.rev !== undefined && body.rev !== stored.rev && query.get('force') !== '1') {
+        throw new HttpError(409, 'This scheme was changed somewhere else (another browser tab?)', { code: 'conflict', project: stored });
+      }
+      let clean;
+      try {
+        clean = sanitizeProject(body);
+      } catch (err) {
+        throw new HttpError(400, err.message);
+      }
+      const next = { ...stored, ...clean, id: stored.id, updatedAt: new Date().toISOString(), rev: (stored.rev || 0) + 1 };
+      await writeJson(projectFile(next.id), next);
+      return next;
+    });
     const clash = await fileNameClash(project);
     return { project, status: await statusOf(project), warnings: clash ? [clash] : [] };
   });
 
-  router.add('DELETE', '/api/projects/:id', async ({ params, query }) => {
-    const project = await loadProject(params.id);
-    if (query.get('file') === '1') {
-      const file = await outputFile(project.fileName);
-      await backupFile(backupsDir, file, config.backupsPerFile);
-      await fs.rm(file, { force: true });
-    }
-    await fs.rm(projectFile(project.id), { force: true });
-    return { ok: true };
-  });
+  router.add('DELETE', '/api/projects/:id', ({ params, query }) =>
+    lockProject(params.id, async () => {
+      const project = await loadProject(params.id);
+      if (query.get('file') === '1') {
+        const file = await outputFile(project.fileName);
+        await backupFile(backupsDir, file, config.backupsPerFile);
+        await fs.rm(file, { force: true });
+      }
+      await fs.rm(projectFile(project.id), { force: true });
+      return { ok: true };
+    }),
+  );
 
   router.add('POST', '/api/projects/:id/duplicate', async ({ params }) => {
     const source = await loadProject(params.id);
     const taken = new Set((await allProjects()).map((p) => p.fileName));
-    let fileName = `${source.fileName}_copy`.slice(0, 80);
-    for (let i = 2; taken.has(fileName); i++) fileName = `${source.fileName}_copy${i}`.slice(0, 80);
+    const fileName = copyFileName(source.fileName, taken);
     const frames = source.frames.map((f) => ({ ...f, id: newId('f') }));
-    return saveNewProject({ ...source, name: `${source.name} (copy)`, fileName, frames });
+    return saveNewProject({ ...source, name: `${source.name.slice(0, 73)} (copy)`, fileName, frames });
   });
 
   router.add('POST', '/api/projects/:id/publish', async ({ req, params }) => {
     const body = await readJsonBody(req);
-    const project = await loadProject(params.id);
+    return lockProject(params.id, () => publish(params.id, Boolean(body.overwrite)));
+  });
+
+  async function publish(id, overwrite) {
+    const project = await loadProject(id);
     const settings = await getSettings();
     const nameError = validateFileName(project.fileName);
     if (nameError) throw new HttpError(400, nameError);
@@ -300,7 +328,7 @@ export function createApi(config, hooks = {}) {
     if (existing !== null) {
       const onDisk = fileHash(existing, project.board);
       const ours = onDisk && (onDisk === project.publishedHash || onDisk === current);
-      if (!ours && !body.overwrite) {
+      if (!ours && !overwrite) {
         throw new HttpError(409, `${project.fileName}.rgba already exists in the output folder and wasn't written by this scheme`, { code: 'exists' });
       }
       if (onDisk !== current) backup = await backupFile(backupsDir, file, config.backupsPerFile);
@@ -318,7 +346,7 @@ export function createApi(config, hooks = {}) {
       bytes: Buffer.byteLength(text),
       backup: backup ? path.basename(backup) : null,
     };
-  });
+  }
 
   router.add('GET', '/api/files', async () => {
     const layout = await getLayout();
@@ -362,7 +390,7 @@ export function createApi(config, hooks = {}) {
     const text = await readText(await outputFile(name));
     if (text === null) throw new HttpError(404, 'File not found');
     const headers = { 'Content-Type': 'application/xml; charset=utf-8' };
-    if (query.get('download') === '1') headers['Content-Disposition'] = `attachment; filename="${encodeURIComponent(name)}.rgba"`;
+    if (query.get('download') === '1') headers['Content-Disposition'] = attachment(`${name}.rgba`);
     send(res, 200, text, headers);
   });
 
@@ -443,7 +471,7 @@ export function createApi(config, hooks = {}) {
         name: file.slice(0, -5),
         versions,
         size: versions.reduce((n, v) => n + v.size, 0),
-        inOutput: (await readText(path.join(dir, file))) !== null,
+        inOutput: await exists(path.join(dir, file)),
       });
     }
     groups.sort((a, b) => b.versions[0].savedAt.localeCompare(a.versions[0].savedAt));
@@ -453,7 +481,7 @@ export function createApi(config, hooks = {}) {
   router.add('GET', '/api/backups/:file/:id', async ({ params, query, res }) => {
     const text = await readBackup(params.file, params.id);
     const headers = { 'Content-Type': 'application/xml; charset=utf-8' };
-    if (query.get('download') === '1') headers['Content-Disposition'] = `attachment; filename="${encodeURIComponent(params.file)}"`;
+    if (query.get('download') === '1') headers['Content-Disposition'] = attachment(params.file);
     send(res, 200, text, headers);
   });
 

@@ -5,6 +5,10 @@ import { resolveControls, getControlColor, setControlColor } from './core/projec
 import { withBrightness, withSaturation, sameColor, isOff, rgbToHsv, hsvToRgb } from './core/color.js';
 
 const LOCAL_KEY = 'rgbcs:v1';
+const RETRY_MS = 5000;
+
+/** The server (or the proxy in front of it) is away, e.g. while the container updates. */
+const isOutage = (err) => err.status === 0 || (err.status >= 502 && err.status <= 504);
 
 function loadLocal() {
   try {
@@ -69,8 +73,10 @@ export class Store {
     this.gesture = null;
     this.editVersion = 0;
     this.savedVersion = 0;
-    this.scheduleSave = debounce(() => this.saveProject(), 700);
-    this.scheduleLayoutSave = debounce(() => this.saveLayout(), 600);
+    this.layoutVersion = 0;
+    this.savedLayoutVersion = 0;
+    this.scheduleSave = debounce(() => this.unsaved && this.saveProject(), 700);
+    this.scheduleLayoutSave = debounce(() => this.flushLayout(), 600);
   }
 
   // --- events ---------------------------------------------------------------
@@ -117,20 +123,39 @@ export class Store {
     this.layout = layout;
     this.controls = resolveControls(layout);
     this.controlById = new Map(this.controls.map((c) => [c.id, c]));
-    for (const id of [...this.selection]) if (!this.controlById.has(id)) this.selection.delete(id);
-    if (save) this.scheduleLayoutSave();
+    // Controls that were removed or lost their light can't stay selected.
+    for (const id of [...this.selection]) if (!this.controlById.get(id)?.pins) this.selection.delete(id);
+    if (!this.selection.has(this.primary)) this.primary = [...this.selection].at(-1) ?? null;
+    if (save) {
+      this.layoutVersion++;
+      this.scheduleLayoutSave();
+    }
     this.emit('layout');
   }
 
-  async saveLayout() {
+  /** The layout has edits the server doesn't have yet. */
+  get layoutUnsaved() {
+    return this.layoutVersion !== this.savedLayoutVersion;
+  }
+
+  /** Save the layout now if it changed. Problems are reported with 'layout-error', never thrown. */
+  flushLayout(options) {
+    this.scheduleLayoutSave.cancel();
+    // One request at a time, so an older layout can't land on top of a newer one.
+    this.layoutSaving = (this.layoutSaving || Promise.resolve()).then(() => this.layoutUnsaved && this.saveLayout(options));
+    return this.layoutSaving;
+  }
+
+  async saveLayout({ retry = false } = {}) {
+    clearTimeout(this.layoutRetry);
+    const version = this.layoutVersion;
     try {
-      const saved = await api.saveLayout(this.layout);
-      // Keep local object identity; the server only normalises values.
-      this.layout.width = saved.width;
-      this.layout.height = saved.height;
+      await api.saveLayout(this.layout);
+      this.savedLayoutVersion = version;
     } catch (err) {
-      this.emit('error');
-      throw err;
+      this.layoutError = err;
+      if (!retry) this.emit('layout-error');
+      if (isOutage(err)) this.layoutRetry = setTimeout(() => this.flushLayout({ retry: true }), RETRY_MS);
     }
   }
 
@@ -148,6 +173,12 @@ export class Store {
 
   async refreshProjects() {
     this.projects = await api.projects();
+    // The open scheme's file may have been deleted or put back meanwhile.
+    const open = this.projects.find((p) => p.id === this.project?.id);
+    if (open && open.status !== this.status) {
+      this.status = open.status;
+      this.emit('status');
+    }
     this.emit('projects');
   }
 
@@ -197,25 +228,47 @@ export class Store {
     return switched;
   }
 
-  async openProject(id) {
+  /**
+   * Switch to a scheme. With autosave off the caller has already asked whether
+   * to save the current one; `discard` drops its unsaved edits.
+   */
+  async openProject(id, { discard = false } = {}) {
+    // When schemes are clicked in quick succession only the last one opens.
+    const request = (this.openRequest = {});
     if (this.project?.id === id) return;
-    // With autosave off the caller has already asked whether to save or discard.
-    await this.autoFlush();
     const { project, status } = await api.project(id);
+    // After fetching, so edits made while waiting are saved too.
+    if (!discard) await this.autoFlush();
+    if (this.openRequest !== request) return;
+    if (!discard && this.autosave && this.unsaved) throw this.saveError;
+    this.setProject(project, status);
+    saveLocal({ lastProject: id });
+  }
+
+  /** Load the open scheme again as the server has it, dropping local edits. */
+  async reloadProject() {
+    const { id } = this.project;
+    const { project, status } = await api.project(id);
+    if (this.project?.id === id) this.setProject(project, status);
+  }
+
+  closeProject() {
+    this.openRequest = null;
+    this.setProject(null, 'unpublished');
+  }
+
+  setProject(project, status) {
+    this.scheduleSave.cancel();
+    clearTimeout(this.saveRetry);
     this.project = project;
     this.status = status;
     this.frameIndex = 0;
     this.selection.clear();
     this.primary = null;
+    this.gesture = null;
     this.history.clear();
     this.editVersion = this.savedVersion = 0;
     this.saveState = 'saved';
-    saveLocal({ lastProject: id });
-    this.emit('project', 'frame', 'selection', 'history', 'save', 'status');
-  }
-
-  closeProject() {
-    this.project = null;
     this.emit('project', 'frame', 'selection', 'history', 'save', 'status');
   }
 
@@ -249,6 +302,8 @@ export class Store {
       }
     }
     fn(this.project.frames);
+    // Listeners read the current frame, so it has to exist before they're told.
+    this.frameIndex = Math.min(this.frameIndex, this.project.frames.length - 1);
     this.markDirty();
     this.emit('frame', 'history');
   }
@@ -280,6 +335,9 @@ export class Store {
   restore(snap) {
     this.project.frames = snap.frames;
     this.frameIndex = Math.min(snap.frameIndex, snap.frames.length - 1);
+    // Undo in the middle of a drag: the rest of the drag is a new edit.
+    if (this.gesture) this.beginGesture();
+    this.syncColorFromSelection();
     this.markDirty();
     this.emit('frame', 'project', 'history');
   }
@@ -377,11 +435,13 @@ export class Store {
   paint(ids, rgb = this.color) {
     const targets = ids.filter((id) => this.controlById.get(id)?.pins);
     if (!targets.length || !this.project) return;
-    const needed = this.targetFrames().some((f) => targets.some((id) => !sameColor(getControlColor(f.pins, this.controlById.get(id).pins), rgb)));
+    const apply = (pins) => {
+      for (const id of targets) setControlColor(pins, this.controlById.get(id).pins, rgb);
+      return pins;
+    };
+    const needed = this.targetFrames().some((f) => apply(f.pins.slice()).some((v, i) => v !== f.pins[i]));
     if (!needed) return;
-    this.changeFrames(() => {
-      for (const frame of this.targetFrames()) for (const id of targets) setControlColor(frame.pins, this.controlById.get(id).pins, rgb);
-    });
+    this.changeFrames(() => this.targetFrames().forEach((f) => apply(f.pins)));
   }
 
   rememberColor(rgb = this.color) {
@@ -412,13 +472,15 @@ export class Store {
 
   // --- saving -----------------------------------------------------------------
 
-  async saveProject() {
+  async saveProject({ retry = false } = {}) {
     if (!this.project) return;
     if (this.saving) {
       this.saveAgain = true;
       return;
     }
     this.saving = true;
+    clearTimeout(this.saveRetry);
+    let conflict = false;
     const version = this.editVersion;
     const project = this.project;
     this.saveState = 'saving';
@@ -435,15 +497,20 @@ export class Store {
       if (res.warnings?.length) this.lastWarnings = res.warnings;
       this.emit('save', 'status', 'warnings');
     } catch (err) {
+      if (this.project !== project) return;
+      conflict = err.code === 'conflict';
       this.saveState = 'error';
       this.saveError = err;
-      this.emit('save', err.code === 'conflict' ? 'conflict' : 'error');
+      this.emit('save');
+      if (conflict) this.emit('conflict');
+      else if (!retry) this.emit('error'); // a retry that fails again is no news
+      if (this.autosave && isOutage(err)) this.saveRetry = setTimeout(() => this.unsaved && this.saveProject({ retry: true }), RETRY_MS);
     } finally {
       this.saving = false;
-      if (this.saveAgain || (this.autosave && this.saveState === 'dirty' && this.project === project)) {
-        this.saveAgain = false;
-        this.scheduleSave();
-      }
+      const again = this.saveAgain || (this.autosave && this.saveState === 'dirty' && this.project === project);
+      this.saveAgain = false;
+      // After a conflict the user decides first.
+      if (again && !conflict) this.scheduleSave();
     }
   }
 
@@ -462,19 +529,42 @@ export class Store {
     if (this.autosave) await this.flushSave();
   }
 
-  async flushSave() {
+  /** Drop the scheduled save and wait for one that's already on its way. */
+  async settleSave() {
     this.scheduleSave.cancel();
     while (this.saving) await new Promise((r) => setTimeout(r, 50));
-    if (this.project && this.editVersion !== this.savedVersion) await this.saveProject();
   }
 
+  /** Save now, including edits made while saving. Leaves `unsaved` true if it failed. */
+  async flushSave() {
+    do {
+      await this.settleSave();
+      if (!this.unsaved) return;
+      await this.saveProject();
+    } while (this.unsaved && this.saveState !== 'error');
+  }
+
+  /** Save over whatever the server has, after a conflict. */
   async forceSave() {
-    const res = await api.saveProject({ ...this.project, rev: undefined }, true);
-    this.project.rev = res.project.rev;
-    this.savedVersion = this.editVersion;
-    this.saveState = 'saved';
+    await this.settleSave();
+    const project = this.project;
+    const version = this.editVersion;
+    const res = await api.saveProject({ ...project, rev: undefined }, true);
+    if (this.project !== project) return;
+    project.rev = res.project.rev;
+    project.updatedAt = res.project.updatedAt;
+    this.savedVersion = version;
+    this.saveState = this.unsaved ? 'dirty' : 'saved';
     this.status = res.status;
+    this.updateSummary(project, res.status);
     this.emit('save', 'status');
+    if (this.unsaved && this.autosave) this.scheduleSave();
+  }
+
+  /** Stop treating the current edits as unsaved, right before switching to another scheme. */
+  dropEdits() {
+    this.scheduleSave.cancel();
+    this.savedVersion = this.editVersion;
   }
 
   /**
@@ -483,12 +573,17 @@ export class Store {
    * Returns the server's reply; the caller opens the new scheme.
    */
   async saveAs({ name, fileName }) {
-    this.scheduleSave.cancel();
-    while (this.saving) await new Promise((r) => setTimeout(r, 50));
+    await this.settleSave();
     const p = this.project;
-    const res = await api.createProject({ name, fileName, board: p.board, frames: p.frames });
-    // Drop the original's unsaved edits so switching away neither saves nor asks about them.
-    if (this.project === p) this.savedVersion = this.editVersion;
+    let res;
+    try {
+      res = await api.createProject({ name, fileName, board: p.board, frames: p.frames, notes: p.notes });
+    } catch (err) {
+      if (this.autosave && this.unsaved) this.scheduleSave(); // still the original's edits, then
+      throw err;
+    }
+    // Switching away now neither saves the original's edits nor asks about them.
+    if (this.project === p) this.dropEdits();
     this.projects.unshift({ ...res.project, status: res.status, thumb: res.project.frames[0].pins, frameCount: res.project.frames.length });
     this.emit('projects', 'save');
     return res;
@@ -514,18 +609,23 @@ export class Store {
   }
 
   async publish({ overwrite = false } = {}) {
+    const project = this.project;
     await this.flushSave();
-    if (this.saveState === 'error') throw this.saveError;
-    const res = await api.publish(this.project.id, overwrite);
-    this.project.publishedAt = res.publishedAt;
-    this.status = 'published';
-    this.updateSummary(this.project, 'published');
-    this.emit('status');
+    if (this.project === project && this.unsaved) throw this.saveError;
+    const res = await api.publish(project.id, overwrite);
+    project.publishedAt = res.publishedAt;
+    this.updateSummary(project, 'published');
+    // Another scheme may have been opened while the file was being written.
+    if (this.project === project) {
+      this.status = 'published';
+      this.emit('status');
+    }
     return res;
   }
 
+  /** Send only what changed, so settings changed in another browser stay as they are. */
   async saveSettings(patch) {
-    this.settings = await api.saveSettings({ ...this.settings, ...patch });
+    this.settings = await api.saveSettings(patch);
     this.emit('settings', 'save');
     // Turning autosave back on catches up with edits made while it was off.
     if (patch.autosave && this.unsaved) this.scheduleSave();

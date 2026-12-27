@@ -3,10 +3,11 @@ import { store } from '../store.js';
 import { api } from '../api.js';
 import { openDialog, toast, errorToast } from './dialogs.js';
 import { STARTERS, buildStarter } from '../core/effects.js';
-import { validateFileName, suggestFileName, prettyName } from '../core/rgba.js';
+import { validateFileName, suggestFileName, copyFileName, prettyName } from '../core/rgba.js';
 import { projectFromRgba } from '../core/project.js';
 
-function nameFields({ name = '', fileName = '' } = {}) {
+/** Name and file name inputs. `ownId` is the scheme being renamed: its own file name is no clash. */
+function nameFields({ name = '', fileName = '', ownId = null } = {}) {
   const prefix = store.settings.filePrefix;
   const nameInput = h('input', { type: 'text', value: name, maxlength: 80, placeholder: 'e.g. Mike blue', autofocus: true, 'aria-label': 'Scheme name' });
   const fileInput = h('input.mono', { type: 'text', value: fileName || suggestFileName(name, prefix), maxlength: 80, spellcheck: 'false', 'aria-label': 'File name' });
@@ -14,7 +15,7 @@ function nameFields({ name = '', fileName = '' } = {}) {
   let touched = Boolean(fileName);
   const check = () => {
     const err = validateFileName(fileInput.value);
-    const clash = store.projects.find((p) => p.fileName === fileInput.value);
+    const clash = store.projects.find((p) => p.id !== ownId && p.fileName === fileInput.value);
     msg.textContent = err || (clash ? `“${clash.name}” already publishes to this file name.` : `Saved as ${fileInput.value}.rgba`);
     msg.className = 'field-msg' + (err ? ' error' : clash ? ' warn' : '');
     return !err;
@@ -142,9 +143,8 @@ export async function importLocalFile(file) {
 export function openSaveAsDialog() {
   const project = store.project;
   const taken = new Set(store.projects.map((p) => p.fileName));
-  let fileName = `${project.fileName}_copy`.slice(0, 80);
-  for (let i = 2; taken.has(fileName); i++) fileName = `${project.fileName}_copy${i}`.slice(0, 80);
-  const fields = nameFields({ name: `${project.name} (copy)`, fileName });
+  const copyName = `${project.name.slice(0, 73)} (copy)`;
+  const fields = nameFields({ name: copyName, fileName: copyFileName(project.fileName, taken) });
   const note = store.unsaved
     ? `Your unsaved changes go into the new scheme. “${project.name}” stays as it was last saved.`
     : store.autosave
@@ -162,7 +162,7 @@ export function openSaveAsDialog() {
         onClick: async () => {
           if (!fields.check()) return false;
           try {
-            const res = await store.saveAs({ name: fields.nameInput.value.trim() || `${project.name} (copy)`, fileName: fields.fileInput.value });
+            const res = await store.saveAs({ name: fields.nameInput.value.trim() || copyName, fileName: fields.fileInput.value });
             location.hash = `#/editor/${res.project.id}`;
             toast(`Saved as “${res.project.name}”`, { kind: 'success' });
           } catch (err) {
@@ -177,7 +177,7 @@ export function openSaveAsDialog() {
 
 export function openRenameDialog() {
   const project = store.project;
-  const fields = nameFields({ name: project.name, fileName: project.fileName });
+  const fields = nameFields({ name: project.name, fileName: project.fileName, ownId: project.id });
   return openDialog({
     title: 'Rename scheme',
     size: 'sm',

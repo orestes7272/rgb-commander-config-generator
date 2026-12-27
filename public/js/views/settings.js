@@ -1,4 +1,4 @@
-import { h, icon } from '../dom.js';
+import { h, icon, keepFocus } from '../dom.js';
 import { store } from '../store.js';
 import { toast, errorToast } from '../ui/dialogs.js';
 import { BackupsCard } from '../ui/backups-card.js';
@@ -77,6 +77,10 @@ export class SettingsView {
 
   render() {
     this.mountInfoListener();
+    keepFocus(this.el, () => this.build());
+  }
+
+  build() {
     const s = store.settings;
     const info = store.info;
     const toggle = (key, label, hint) =>
@@ -85,7 +89,7 @@ export class SettingsView {
       h(
         'label.setting',
         h('div', h('strong', label), h('p', hint)),
-        h('div.input-suffix', h('input.num', { type: 'number', min, max, value: s[key], onchange: (e) => this.save({ [key]: Number(e.target.value) }) }), unit ? h('span', unit) : null),
+        h('div.input-suffix', h('input.num', { type: 'number', min, max, value: s[key], onchange: (e) => (e.target.value ? this.save({ [key]: Number(e.target.value) }) : this.render()) }), unit ? h('span', unit) : null),
       );
     this.el.replaceChildren(
       h('header.page-head', h('div', h('h1', 'Settings'), h('p', 'Stored in the app’s data folder and shared by every browser.'))),

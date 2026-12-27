@@ -1,5 +1,7 @@
 import { h, icon } from '../dom.js';
 
+const openDialogs = new Set();
+
 /**
  * Modal dialog built on <dialog>. Actions: [{ label, value, kind, onClick }]
  * where onClick may return false to keep the dialog open.
@@ -29,6 +31,8 @@ export function openDialog({ title, subtitle, body, actions = [], size = 'md', o
     closed = true;
     onClose?.(value);
     dlg.close();
+    openDialogs.delete(dlg);
+    raiseToasts(); // out of this dialog before it goes
     dlg.remove();
     // <dialog> hands focus back to its opener. After a mouse close that would
     // leave e.g. the Effects button focused, and Space would reopen it.
@@ -75,6 +79,8 @@ export function openDialog({ title, subtitle, body, actions = [], size = 'md', o
   });
   document.body.append(dlg);
   dlg.showModal();
+  openDialogs.add(dlg);
+  raiseToasts();
   const focusable = dlg.querySelector('[autofocus]') || bodyEl.querySelector('input, select, textarea') || footer.querySelector('.primary');
   focusable?.focus();
   return { el: dlg, body: bodyEl, close, result };
@@ -94,6 +100,18 @@ export function confirmDialog({ title, message, confirm = 'OK', cancel = 'Cancel
 
 const toastHost = () => document.getElementById('toasts');
 
+/**
+ * Keep messages visible and clickable over a modal dialog. Everything outside
+ * the dialog is inert and under its backdrop, so they move inside it and, as a
+ * popover, into the browser's top layer.
+ */
+function raiseToasts() {
+  const host = toastHost();
+  const parent = [...openDialogs].at(-1) || document.body;
+  if (host.parentNode !== parent) parent.append(host);
+  if (host.showPopover && !host.matches(':popover-open')) host.showPopover();
+}
+
 export function toast(message, { kind = 'info', timeout = 4500, action } = {}) {
   const icons = { info: 'info', success: 'check', error: 'alert', warn: 'alert' };
   const el = h(
@@ -105,6 +123,7 @@ export function toast(message, { kind = 'info', timeout = 4500, action } = {}) {
     h('button.toast-x', { type: 'button', 'aria-label': 'Dismiss', onclick: () => dismiss() }, icon('x', { size: 14 })),
   );
   toastHost().append(el);
+  raiseToasts();
   requestAnimationFrame(() => el.classList.add('in'));
   let t = timeout ? setTimeout(dismiss, timeout) : null;
   el.addEventListener('mouseenter', () => clearTimeout(t));

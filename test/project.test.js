@@ -15,7 +15,7 @@ import {
   newFrame,
   frameColors,
 } from '../public/js/core/project.js';
-import { parseRgba } from '../public/js/core/rgba.js';
+import { parseRgba, serializeRgba } from '../public/js/core/rgba.js';
 import { ledboardSnippet, coloursSnippet } from '../public/js/core/snippets.js';
 
 const uio = BOARDS.ultimateio;
@@ -130,4 +130,37 @@ test('colour snippet reuses stock colour names and invents the rest', () => {
   assert.match(rom, /<control name="P1_BUTTON1" colour="Red"\/>/);
   assert.match(rom, /<control name="P2_BUTTON1" colour="MikeBlue1"\/>/);
   assert.equal(frameColors(pins, controls).length, 2);
+});
+
+test('reading a single-colour LED and writing it back changes nothing, whatever its tint', () => {
+  for (const tint of ['#ffffff', '#800000', '#102030', '#000000']) {
+    const pins = [200];
+    const led = { single: 1, tint };
+    for (let i = 0; i < 3; i++) setControlColor(pins, led, getControlColor(pins, led));
+    assert.deepEqual(pins, [200], tint);
+  }
+});
+
+test('pins the frame does not have are left alone', () => {
+  const pins = new Array(64).fill(1);
+  setControlColor(pins, { r: 64, g: 65, b: 66 }, { r: 9, g: 9, b: 9 });
+  setControlColor(pins, { single: 70 }, { r: 9, g: 9, b: 9 });
+  assert.equal(pins.length, 64);
+  assert.equal(pins[63], 9);
+});
+
+test('import notes tell short frames from long ones', () => {
+  const file = (n) => serializeRgba([{ delay: 10, values: new Array(n).fill(5) }]);
+  const notes = (n) => projectFromRgba(file(n), { name: 'x', fileName: 'x' }).warnings.join(' ');
+  assert.match(notes(32), /repeated across all 96 pins/);
+  assert.match(notes(120), /only the first 96 were kept/);
+  assert.doesNotMatch(notes(120), /repeated/);
+  assert.doesNotMatch(notes(96), /repeated|kept/);
+});
+
+test('duplicate frame ids are replaced', () => {
+  const frame = { id: 'f_same', ms: 10, pins: new Array(96).fill(0) };
+  const { frames } = sanitizeProject({ name: 'x', fileName: 'x', board: 'ultimateio', frames: [frame, { ...frame }, { ...frame }] });
+  assert.equal(frames[0].id, 'f_same');
+  assert.equal(new Set(frames.map((f) => f.id)).size, 3);
 });

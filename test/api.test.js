@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import net from 'node:net';
 import { start } from '../server/index.js';
 
 let server;
@@ -363,4 +364,98 @@ test('backup routes refuse paths outside the backups folder', async () => {
   }
   assert.equal((await api('DELETE', '/api/backups/..%2Fprojects')).status, 404);
   assert.ok((await fs.readdir(path.join(tmp, 'config', 'projects'))).length > 0, 'the projects folder survived');
+});
+
+/** One request exactly as written, without fetch tidying up the URL. */
+const raw = (requestLine) =>
+  new Promise((resolve, reject) => {
+    const socket = net.connect(server.address().port, '127.0.0.1', () => socket.write(`${requestLine} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`));
+    let reply = '';
+    socket.on('data', (d) => (reply += d));
+    socket.on('end', () => resolve(Number(reply.split(' ')[1])));
+    socket.on('error', reject);
+  });
+
+test('odd request targets get an answer instead of stopping the server', async () => {
+  assert.equal(await raw('GET //'), 200);
+  assert.equal(await raw('GET http://[broken'), 400);
+  assert.ok((await raw('GET /%E0%A4%A')) >= 400);
+  assert.equal((await api('GET', '/api/health')).status, 200);
+});
+
+test('JSON bodies that are not objects are refused', async () => {
+  for (const body of [null, 5, [1]]) assert.equal((await api('PUT', '/api/settings', body)).status, 400);
+});
+
+test('duplicating a scheme with the longest file name works, again and again', async () => {
+  const { project } = (await api('POST', '/api/projects', { name: 'Long', fileName: 'l'.repeat(80), frames: [{ ms: 100, pins: pins(1) }] })).body;
+  const names = new Set([project.fileName]);
+  for (let i = 0; i < 3; i++) {
+    const copy = await api('POST', `/api/projects/${project.id}/duplicate`);
+    assert.equal(copy.status, 200);
+    names.add(copy.body.project.fileName);
+  }
+  assert.equal(names.size, 4);
+});
+
+test('saving and publishing at the same time loses nothing', async () => {
+  let { project } = (await api('POST', '/api/projects', { name: 'Race', fileName: 'race', frames: [{ ms: 100, pins: pins(1) }] })).body;
+  for (let i = 2; i < 12; i++) {
+    const [saved, published] = await Promise.all([
+      api('PUT', `/api/projects/${project.id}`, { ...project, frames: [{ ms: 100, pins: pins(i) }] }),
+      api('POST', `/api/projects/${project.id}/publish`, { overwrite: true }),
+    ]);
+    assert.equal(saved.status, 200);
+    assert.equal(published.status, 200);
+    ({ project } = (await api('GET', `/api/projects/${project.id}`)).body);
+    assert.equal(project.frames[0].pins[0], i, 'the save is still there');
+    assert.ok(project.publishedAt);
+  }
+});
+
+test('two saves of the same version cannot both win', async () => {
+  const { project } = (await api('POST', '/api/projects', { name: 'Twice', fileName: 'twice', frames: [{ ms: 100, pins: pins(1) }] })).body;
+  const save = (name) => api('PUT', `/api/projects/${project.id}`, { ...project, name });
+  const replies = await Promise.all([save('A'), save('B')]);
+  assert.deepEqual(replies.map((r) => r.status).sort(), [200, 409]);
+  const winner = replies.find((r) => r.status === 200).body.project.name;
+  assert.equal((await api('GET', `/api/projects/${project.id}`)).body.project.name, winner);
+});
+
+test('settings saved at the same time are all kept', async () => {
+  await Promise.all([api('PUT', '/api/settings', { showPorts: true }), api('PUT', '/api/settings', { eol: 'lf' }), api('PUT', '/api/settings', { defaultFrameMs: 77 })]);
+  const s = (await api('GET', '/api/settings')).body;
+  assert.deepEqual([s.showPorts, s.eol, s.defaultFrameMs], [true, 'lf', 77]);
+  await api('PUT', '/api/settings', { showPorts: false, eol: 'crlf', defaultFrameMs: 200 });
+});
+
+test('something unreadable in the output folder does not hide the schemes', async () => {
+  const { project } = (await api('POST', '/api/projects', { name: 'Blocked', fileName: 'blocked', frames: [{ ms: 100, pins: pins(1) }] })).body;
+  await fs.mkdir(path.join(outputDir, 'blocked.rgba'));
+  try {
+    const list = await api('GET', '/api/projects');
+    assert.equal(list.status, 200);
+    assert.equal(list.body.find((p) => p.id === project.id).status, 'foreign');
+  } finally {
+    await fs.rmdir(path.join(outputDir, 'blocked.rgba'));
+  }
+});
+
+test('a layout file that cannot be used is set aside, not overwritten', async () => {
+  const file = path.join(tmp, 'config', 'layout.json');
+  const good = (await api('GET', '/api/layout')).body;
+  const broken = '{"controls": "hand-edited"}';
+  await fs.writeFile(file, broken);
+  assert.ok((await api('GET', '/api/layout')).body.controls.length, 'falls back to a working layout');
+  assert.equal((await api('PUT', '/api/layout', good)).status, 200);
+  assert.equal(await fs.readFile(path.join(tmp, 'config', 'layout.invalid.json'), 'utf8'), broken);
+});
+
+test('a file with a reserved name opens under a usable one', async () => {
+  await fs.copyFile(new URL('./fixtures/custom_mike_blue.rgba', import.meta.url), path.join(outputDir, 'STATIC.rgba'));
+  const files = (await api('GET', '/api/files')).body;
+  assert.ok(files.some((f) => f.name === 'STATIC'));
+  const res = await api('POST', '/api/files/STATIC/import');
+  assert.equal(res.status, 200);
+  assert.notEqual(res.body.project.fileName.toUpperCase(), 'STATIC');
 });

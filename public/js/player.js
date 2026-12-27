@@ -40,6 +40,9 @@ export class Player {
 
   tick = () => {
     if (!this.playing) return;
+    // Browsers slow timers down in background tabs. Carry on from here afterwards
+    // instead of racing through every frame that was missed.
+    if (performance.now() - this.next > 250) this.next = performance.now();
     const entry = this.schedule[this.step];
     this.onFrame(entry.index, entry.pins, this.step);
     // Minimum 16 ms so 0 ms frames still show up for a screen refresh.
