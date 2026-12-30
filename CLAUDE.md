@@ -1,12 +1,9 @@
 # CLAUDE.md
 
-Notes for Claude working on this project. See `README.md` for what the project is.
+An app to design button lighting for your arcade cabinet in a browser, see it glow the way the LEDs will, and publish.
 
 ## Git workflow
-
-- **Commit and push directly to `main`.** Don't create feature branches or open pull requests
-  unless explicitely asked for by the owner.
-- Claude Code setups (the web version especially) may create their own working branch for the
-  session. Even then, don't use that branch: commit on `main` and push `main`
-  (`git push origin HEAD:main`). Don't push the session branch.
-- This is a very small project: branches and PRs add very little here and create unwanted overhead.
+- Solo project: commit and push directly to `main`. No feature branches or PRs
+  unless the owner explicitly asks.
+- If the session starts on its own branch (common in Claude Code on the web), don't
+  commit to or push that branch. Commit on `main` (or push with `git push origin HEAD:main`).
